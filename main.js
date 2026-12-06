@@ -18,9 +18,12 @@ const ARQ_CAPA = path.join(DADOS, 'capa.img');
 const ARQ_FUNDO = path.join(DADOS, 'fundo-windows.jpg');
 const ARQ_LOG = path.join(DADOS, 'nexo.log');
 const ARQ_VOLTAR = path.join(DADOS, 'voltar-ao-windows.flag');
+const ARQ_PAUSA = path.join(DADOS, 'pular-inicio-automatico.flag'); // escrito pela emergência
+const VIA_LOGIN = process.argv.includes('--login');             // aberto pelo início automático do Windows
 const SELFTEST = process.argv.includes('--selftest');
 const ENTRADA_SHELL = process.argv.includes('--shell');        // chamado pelo Windows no login
 const MODO_SHELL = process.argv.includes('--shell-filho');     // chamado pelo supervisor
+const ARGS_LOGIN = [BASE, '--login'];
 const REG_WINLOGON = 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon';
 
 fs.mkdirSync(ICONES, { recursive: true });
@@ -44,6 +47,14 @@ function log(...a) {
   if (SELFTEST) process.stdout.write(linha);
 }
 
+// Saiu pela emergência? O Explorer, ao abrir, roda os apps de inicialização (inclusive o Nexo).
+// Nesse caso o Nexo não reabre sozinho (só no próximo login de verdade).
+if (VIA_LOGIN && fs.existsSync(ARQ_PAUSA)) {
+  let t = 0;
+  try { t = Number(fs.readFileSync(ARQ_PAUSA, 'utf8')) || 0; fs.unlinkSync(ARQ_PAUSA); } catch {}
+  if (Date.now() - t < 10 * 60 * 1000) { log('início automático ignorado: acabou de voltar ao Windows pela emergência'); process.exit(0); }
+}
+
 // ---------- config ----------
 const PADRAO = {
   modo: 'desktop',            // 'desktop' = área de trabalho | 'popup' = só a janela do Ctrl+Space
@@ -64,10 +75,12 @@ let config = { ...PADRAO, ...lerJson(ARQ_CONFIG, {}) };
 if (!fs.existsSync(ARQ_CONFIG)) salvarJson(ARQ_CONFIG, config);
 const DESKTOP = MODO_SHELL || config.modo === 'desktop';
 const w32 = DESKTOP ? require('./win32.js') : null;
+const w32sempre = () => w32 || require('./win32.js');
 
 if (!config.aceleracaoGpu) {
   app.disableHardwareAcceleration();
-  app.commandLine.appendSwitch('in-process-gpu'); // sem GPU, o compositor roda no processo principal (um processo a menos)
+  // Sem 'in-process-gpu' de propósito: com ele uma falha do compositor (ex.: IDXGISwapChain::ResizeBuffers)
+  // congelava o Nexo inteiro. Num processo próprio, o Chromium só reinicia a GPU. Custa ~1 processo a mais.
 }
 app.commandLine.appendSwitch('renderer-process-limit', '1');
 // No popup a janela some quando não está em uso; no desktop deixamos o Chromium detectar quando está coberta (para de desenhar)
@@ -210,9 +223,9 @@ function abrir(alvo) {
   const v = alvo.valor;
   switch (alvo.tipo) {
     // ShellExecute direto (funciona também sem o Explorer como shell)
-    case 'app': shell.openExternal('shell:AppsFolder\\' + v).catch(e => { log('openExternal falhou, usando explorer', e.message); destacado('explorer.exe', ['shell:AppsFolder\\' + v]); }); break;
+    case 'app': abrirNoShell('shell:AppsFolder\\' + v); break;
     case 'url':
-      if (/^shell:/i.test(v)) shell.openExternal(v).catch(() => destacado('explorer.exe', [v]));
+      if (/^shell:/i.test(v)) abrirNoShell(v);
       else shell.openExternal(v);
       break;
     case 'exe': destacado(v, []); break;
@@ -221,6 +234,16 @@ function abrir(alvo) {
     case 'acao': acao(v); return;
   }
   log('abriu', alvo.tipo, v);
+}
+// ShellExecute direto: o shell.openExternal do Electron estragava o "shell:AppsFolder" e falhava sempre
+function abrirNoShell(alvo) {
+  let r = 0;
+  try { r = w32sempre().abrirShell(alvo); } catch (e) { log('ShellExecute erro:', e.message); }
+  if (r > 32) return true;
+  log('ShellExecute falhou', r, alvo);
+  // no modo shell, chamar o explorer.exe levantaria o Windows inteiro (barra, Iniciar...)
+  if (!MODO_SHELL) destacado('explorer.exe', [alvo]);
+  return false;
 }
 const reg = (...args) => new Promise(res => execFile('reg.exe', args, { windowsHide: true }, (e, out) => res(e ? null : out)));
 const linhaShell = () => `"${process.execPath}" "${BASE}" --shell`;
@@ -238,7 +261,7 @@ async function definirShell(ligar) {
 function mudarModo(modo) {
   config.modo = modo;
   salvarJson(ARQ_CONFIG, config);
-  if (modo === 'desktop') app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: [BASE] });
+  if (modo === 'desktop') app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ARGS_LOGIN });
   log('mudando para o modo', modo);
   app.relaunch({ args: [BASE] });
   app.quit();
@@ -260,6 +283,7 @@ async function acao(nome) {
     case 'shell-ligar': await definirShell(true); enviarModo(); break;
     case 'shell-desligar': await definirShell(false); enviarModo(); break;
     case 'voltar-windows': await voltarAoWindows(); break;
+    case 'elevar': if (DESKTOP && !elevado) elevar(); break;
     case 'sair':
       if (MODO_SHELL) await voltarAoWindows(); else app.quit();
       break;
@@ -320,12 +344,21 @@ function copiarPapelDeParede() { // a imagem que o Windows está mostrando agora
   }
 }
 
+// tela cheia de verdade (sem moldura, cantos retos, sem borda) no monitor dado
+function cobrir(w, h, bounds) {
+  const fis = screen.dipToScreenRect(null, bounds);
+  let vis = null;
+  try { vis = w32.cobrirMonitor(h, fis); } catch (e) { log('cobrirMonitor', e.message); w.setBounds(bounds); }
+  if (vis && (vis.x !== fis.x || vis.y !== fis.y || vis.width !== fis.width || vis.height !== fis.height)) log('AVISO tela não ficou exata', fis, vis);
+  return vis;
+}
+
 function criarDesktop() {
   copiarPapelDeParede();
   const d = screen.getPrimaryDisplay().bounds;
   win = new BrowserWindow({
     x: d.x, y: d.y, width: d.width, height: d.height, show: false, frame: false, transparent: false,
-    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    thickFrame: false, roundedCorners: false, resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
     skipTaskbar: true, hasShadow: false, backgroundColor: '#0d0e13', title: 'Nexo',
     webPreferences: { preload: path.join(BASE, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, backgroundThrottling: true },
   });
@@ -334,12 +367,12 @@ function criarDesktop() {
   win.loadFile(path.join(BASE, 'ui', 'index.html'), { query: { modo: 'desktop' } });
   win.once('ready-to-show', () => {
     win.showInactive();
-    win.setBounds(screen.getPrimaryDisplay().bounds);
+    const vis = cobrir(win, hwnd, screen.getPrimaryDisplay().bounds);
     w32.paraOFundo(hwnd);
     // só depois de mostrada e posicionada: segura a janela no fundo (como a área de trabalho),
     // a não ser quando chamada com Ctrl+Space. Ligado antes disso, atrapalhava a criação (x=8, invisível).
     win.hookWindowMessage(0x0046 /* WM_WINDOWPOSCHANGING */, (_w, l) => { if (!elevado) { try { w32.forcarFundo(l); } catch (e) { log('forcarFundo', e.message); } } });
-    log('desktop pronto', win.getBounds(), 'visível', win.isVisible());
+    log('desktop pronto', vis, 'visível', win.isVisible());
     if (MODO_SHELL) log('SetShellWindow:', w32.virarShell(hwnd));
     mostrar(true);
   });
@@ -347,7 +380,7 @@ function criarDesktop() {
   win.on('hide', () => setTimeout(() => { if (!app.sair) win.showInactive(); }, 50));
   win.on('blur', () => { if (elevado && Date.now() - mostradoEm > 250) abaixar(false); });
   win.on('close', e => { if (!app.sair) e.preventDefault(); });
-  screen.on('display-metrics-changed', () => { const b = screen.getPrimaryDisplay().bounds; win.setBounds(b); if (barraOcultaPorNos) w32.esconderBarra(screen.getPrimaryDisplay()); sincronizarMonitores(); });
+  screen.on('display-metrics-changed', () => { const b = screen.getPrimaryDisplay().bounds; cobrir(win, hwnd, b); if (barraOcultaPorNos) w32.esconderBarra(screen.getPrimaryDisplay()); sincronizarMonitores(); });
   screen.on('display-added', () => setTimeout(sincronizarMonitores, 500));
   screen.on('display-removed', () => setTimeout(sincronizarMonitores, 500));
   win.webContents.once('did-finish-load', sincronizarMonitores);
@@ -363,7 +396,7 @@ const secundarias = new Map(); // display.id -> { win, hwnd, display, coberta }
 function criarSecundaria(d) {
   const w = new BrowserWindow({
     x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height, show: false, frame: false,
-    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    thickFrame: false, roundedCorners: false, resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
     skipTaskbar: true, hasShadow: false, backgroundColor: '#0d0e13', title: 'Nexo',
     webPreferences: { preload: path.join(BASE, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, backgroundThrottling: true },
   });
@@ -372,14 +405,14 @@ function criarSecundaria(d) {
   w.loadFile(path.join(BASE, 'ui', 'secundario.html'));
   w.once('ready-to-show', () => {
     w.showInactive();
-    w.setBounds(s.display.bounds);
+    cobrir(w, s.hwnd, s.display.bounds);
     w32.paraOFundo(s.hwnd);
     // sempre no fundo (a secundária nunca é "elevada")
     w.hookWindowMessage(0x0046 /* WM_WINDOWPOSCHANGING */, (_w, l) => { try { w32.forcarFundo(l); } catch (e) { log('forcarFundo 2', e.message); } });
     s.pronta = true;
     w.webContents.send('modo', { fundo: urlFundo(), cor: config.cor });
     atualizarJanelas(true);
-    log('monitor extra pronto', w.getBounds());
+    log('monitor extra pronto', w32.areaVisivel(s.hwnd));
   });
   w.on('minimize', () => setTimeout(() => { if (!w.isDestroyed()) w.restore(); }, 50));
   w.on('hide', () => setTimeout(() => { if (!app.sair && !w.isDestroyed()) w.showInactive(); }, 50));
@@ -392,7 +425,7 @@ function sincronizarMonitores() {
   for (const [id, s] of secundarias) {
     const d = extras.find(x => x.id === id);
     if (!d) { s.removendo = true; if (!s.win.isDestroyed()) s.win.destroy(); secundarias.delete(id); log('monitor saiu', id); }
-    else if (JSON.stringify(d.bounds) !== JSON.stringify(s.display.bounds)) { s.display = d; s.win.setBounds(d.bounds); }
+    else if (JSON.stringify(d.bounds) !== JSON.stringify(s.display.bounds)) { s.display = d; cobrir(s.win, s.hwnd, d.bounds); }
   }
   for (const d of extras) if (!secundarias.has(d.id)) criarSecundaria(d);
 }
@@ -539,7 +572,7 @@ ipcMain.on('copiar', (_, texto) => { clipboard.writeText(String(texto)); });
 ipcMain.on('esconder', () => esconder());
 ipcMain.on('midia', (_, cmd) => { if (sensores && ['play', 'proxima', 'anterior'].includes(cmd)) sensores.stdin.write(cmd + '\n'); });
 ipcMain.on('nota', (_, texto) => { try { fs.writeFileSync(ARQ_NOTA, String(texto).slice(0, 20000)); } catch {} });
-const ACOES_UI = ['bloquear', 'suspender', 'reiniciar', 'desligar', 'sair-conta', 'gerenciador', 'modo-desktop', 'modo-popup', 'barra', 'shell-ligar', 'shell-desligar', 'voltar-windows', 'sair', 'config'];
+const ACOES_UI = ['elevar', 'bloquear', 'suspender', 'reiniciar', 'desligar', 'sair-conta', 'gerenciador', 'modo-desktop', 'modo-popup', 'barra', 'shell-ligar', 'shell-desligar', 'voltar-windows', 'sair', 'config'];
 ipcMain.on('acao', (_, nome) => { if (ACOES_UI.includes(nome)) { log('ação', nome); acao(nome); } });
 ipcMain.on('janela', (_, p) => {
   if (!DESKTOP || !p || typeof p.hwnd !== 'number') return;
@@ -547,6 +580,14 @@ ipcMain.on('janela', (_, p) => {
   if (p.acao === 'alternar') w32.alternarJanela(p.hwnd);
   else if (p.acao === 'fechar') w32.fechar(p.hwnd);
   setTimeout(() => atualizarJanelas(true), 150);
+});
+// dock editado (nova ordem / itens removidos)
+ipcMain.handle('fixados', (_, lista) => {
+  if (!Array.isArray(lista)) return config.fixados;
+  config.fixados = [...new Set(lista.filter(n => typeof n === 'string' && n.length > 0 && n.length < 200))].slice(0, 40);
+  salvarJson(ARQ_CONFIG, config);
+  log('dock editado:', config.fixados);
+  return config.fixados;
 });
 ipcMain.handle('fixar', (_, nome) => {
   const f = new Set(config.fixados || []);
@@ -561,7 +602,7 @@ function criarBandeja() {
   const img = nativeImage.createFromPath(path.join(BASE, 'ui', 'icone.png')).resize({ width: 16, height: 16 });
   tray = new Tray(img);
   tray.setToolTip(`Nexo — ${config.atalho.replace('Control', 'Ctrl')}`);
-  const login = () => app.getLoginItemSettings({ path: process.execPath, args: [BASE] }).openAtLogin;
+  const login = () => app.getLoginItemSettings({ path: process.execPath, args: ARGS_LOGIN }).openAtLogin;
   const montar = () => tray.setContextMenu(Menu.buildFromTemplate([
     { label: DESKTOP ? 'Buscar (trazer para frente)' : 'Abrir Nexo', click: () => (DESKTOP ? elevar() : mostrar()) },
     { label: 'Recarregar lista de apps', click: () => indexarApps() },
@@ -570,7 +611,7 @@ function criarBandeja() {
     { label: 'Modo área de trabalho', type: 'radio', checked: DESKTOP, click: () => { if (!DESKTOP) mudarModo('desktop'); } },
     { label: 'Modo popup (Ctrl+Space)', type: 'radio', checked: !DESKTOP, click: () => { if (DESKTOP) mudarModo('popup'); } },
     { label: 'Iniciar com o Windows', type: 'checkbox', checked: login(), click: m => {
-      app.setLoginItemSettings({ openAtLogin: m.checked, path: process.execPath, args: [BASE] }); montar();
+      app.setLoginItemSettings({ openAtLogin: m.checked, path: process.execPath, args: ARGS_LOGIN }); montar();
     } },
     { type: 'separator' },
     { label: 'Sair', click: () => app.quit() },
@@ -603,7 +644,7 @@ app.whenReady().then(async () => {
   criarJanela();
   // modo área de trabalho = tela principal: abre sozinho no login (no modo shell quem abre é o Winlogon)
   if (DESKTOP && !MODO_SHELL && !SELFTEST) {
-    app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: [BASE] });
+    app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ARGS_LOGIN });
   }
   const atalho = registrarAtalho();
   if (MODO_SHELL) {

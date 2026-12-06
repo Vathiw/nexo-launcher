@@ -1,4 +1,7 @@
 {
+  "modo": "desktop",
+  "barraWindows": "esconder",
+  "fundo": "",
   "atalho": "Control+Space",
   "cor": "#ff7a45",
   "cidade": {
@@ -7,13 +10,12 @@
     "lon": -44.9997
   },
   "fixados": [
-    "Explorador de Arquivos",
     "Brave",
+    "Explorador de Arquivos",
     "Discord",
     "Steam",
-    "Visual Studio Code",
     "League of Legends",
-    "Bloco de notas"
+    "Terminal"
   ],
   "esconderAoPerderFoco": true,
   "aceleracaoGpu": false

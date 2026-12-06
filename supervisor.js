@@ -10,6 +10,7 @@ const BASE = __dirname;
 const DADOS = path.join(BASE, 'dados');
 const ARQ_LOG = path.join(DADOS, 'supervisor.log');
 const ARQ_VOLTAR = path.join(DADOS, 'voltar-ao-windows.flag');
+const ARQ_PAUSA = path.join(DADOS, 'pular-inicio-automatico.flag'); // o Explorer não reabre o Nexo logo em seguida
 const REG_WINLOGON = 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon';
 const ELECTRON = process.execPath;
 
@@ -21,6 +22,7 @@ function tirarDoLogin() {
   catch { log('Shell já não estava definido'); }
 }
 function abrirExplorer() {
+  try { fs.writeFileSync(ARQ_PAUSA, String(Date.now())); } catch {}
   const p = spawn('explorer.exe', [], { detached: true, stdio: 'ignore' });
   p.unref();
   log('Explorer aberto');

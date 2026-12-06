@@ -25,6 +25,12 @@ Alternar ícones da área de trabalho, Recarregar lista de apps, Abrir configura
 Teclas: ↑/↓ navegar · Enter abrir · **Ctrl+Enter** (ou clique direito) fixa/desfixa no dock · Esc limpa/fecha.
 Digitar em qualquer lugar vai direto para a busca.
 
+## Editar o dock (barra de baixo)
+**Clique direito no dock** (ou ⚙ > Editar dock):
+- **×** tira o app · **arrastar** muda a ordem · **+** numa janela aberta fixa aquele app
+- **+ Adicionar app**: digite o nome e dê Enter (ou clique) para fixar/tirar
+- **Pronto** ou **Esc** termina. Fica salvo em `fixados` no `config.json`.
+
 ## Configuração (`config.json`)
 - `atalho`: padrão `Control+Space`. **Atenção:** rouba o Ctrl+Space do VS Code/IntelliJ (sugestões).
   Se incomodar, troque para `Alt+Space` ou `Control+Alt+Space`. Se o atalho estiver ocupado, o Nexo usa `Control+Alt+Space`.

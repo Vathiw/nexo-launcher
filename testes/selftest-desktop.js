@@ -4,7 +4,7 @@ const path = require('path');
 const { screen } = require('electron');
 
 module.exports = async function selftest(ctx) {
-  const { app, win, BASE, indexarApps, log, estado, elevar, abaixar, w32, hwnd, atalho, globalShortcut, secundarias } = ctx;
+  const { app, win, BASE, indexarApps, log, estado, elevar, abaixar, w32, hwnd, atalho, globalShortcut, secundarias, abrir } = ctx;
   const SHOTS = path.join(BASE, 'testes', 'shots');
   fs.mkdirSync(SHOTS, { recursive: true });
   const esperar = ms => new Promise(r => setTimeout(r, ms));
@@ -30,6 +30,10 @@ module.exports = async function selftest(ctx) {
 
     const d = screen.getPrimaryDisplay().bounds, b = win.getBounds();
     check('cobre a tela inteira', b.x === d.x && b.y === d.y && b.width === d.width && b.height === d.height, { b, d });
+    // o que aparece DE FATO na tela (sem moldura/borda invisível do Windows), em pixels físicos
+    const igual = (v, r) => !!v && v.x === r.x && v.y === r.y && v.width === r.width && v.height === r.height;
+    const vis = w32.areaVisivel(hwnd()), fis = screen.dipToScreenRect(null, d);
+    check('tela cheia de verdade (sem bordas nem deslocamento)', igual(vis, fis), { vis, fis });
     check('janela visível', win.isVisible(), { min: win.isMinimized(), vis: win.isVisible(), focusable: win.isFocusable() });
 
     // fica no fundo mesmo se algo tentar trazê-la para frente
@@ -46,6 +50,8 @@ module.exports = async function selftest(ctx) {
       if (!s2) continue;
       const b2 = s2.win.getBounds();
       check(`monitor extra ${dx.bounds.x},${dx.bounds.y}: cobre e está visível`, s2.win.isVisible() && b2.x === dx.bounds.x && b2.y === dx.bounds.y && b2.width === dx.bounds.width && b2.height === dx.bounds.height, { b2, d: dx.bounds });
+      const v2 = w32.areaVisivel(s2.hwnd), f2 = screen.dipToScreenRect(null, dx.bounds);
+      check(`monitor extra ${dx.bounds.x},${dx.bounds.y}: tela cheia de verdade`, igual(v2, f2), { v2, f2 });
       s2.win.moveTop(); await esperar(200);
       check(`monitor extra ${dx.bounds.x},${dx.bounds.y}: continua no fundo`, !w32.temJanelaAbaixo(s2.hwnd), w32.temJanelaAbaixo(s2.hwnd));
       await esperar(600);
@@ -54,6 +60,53 @@ module.exports = async function selftest(ctx) {
       check(`monitor extra ${dx.bounds.x},${dx.bounds.y}: relógio, fundo e janelas dele`, /^\d\d:\d\d$/.test(t2.hora) && /url\(/.test(t2.fundo) && t2.dock === reaisAqui, { ...t2, reaisAqui });
       const img = await s2.win.webContents.capturePage();
       fs.writeFileSync(path.join(SHOTS, `d0-monitor-${dx.bounds.x}.png`), img.toPNG());
+    }
+
+    {
+      const antes = JSON.stringify(JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8')).fixados);
+      await js(`document.querySelector('#dock').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))`);
+      await esperar(400);
+      const ed = await js(`({ cls: document.body.classList.contains('editando-dock'), xs: [...document.querySelectorAll('#fixos .x')].filter(x => getComputedStyle(x).display !== 'none').length, n: document.querySelectorAll('#fixos button').length, acoes: getComputedStyle(document.querySelector('#editar-acoes')).display })`);
+      check('dock: clique direito entra no modo edição (× em cada app)', ed.cls && ed.xs === ed.n && ed.n > 0 && ed.acoes === 'flex', ed);
+      await foto('d0-editar-dock');
+      // arrasta o 1º para depois do 2º e confere a ordem salva; depois devolve a ordem original
+      const ordem = await js(`(async () => {
+        const bs = [...document.querySelectorAll('#fixos button')];
+        const dt = new DataTransfer();
+        bs[0].dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+        const r = bs[1].getBoundingClientRect();
+        const op = { bubbles: true, cancelable: true, dataTransfer: dt, clientX: r.right - 2, clientY: r.top + 5 };
+        bs[1].dispatchEvent(new DragEvent('dragover', op));
+        bs[1].dispatchEvent(new DragEvent('drop', op));
+        bs[0].dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+        await new Promise(r => setTimeout(r, 300));
+        return [...document.querySelectorAll('#fixos button')].map(b => b.dataset.nome);
+      })()`);
+      const salvo = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8')).fixados;
+      const orig = JSON.parse(antes);
+      check('dock: arrastar reordena e salva', ordem[0] === orig[1] && ordem[1] === orig[0] && salvo[0] === orig[1], { ordem: ordem.slice(0, 3), salvo: salvo.slice(0, 3) });
+      await js(`window.nexo.salvarFixados(${antes}).then(() => 0)`);
+      await js(`document.querySelector('#b-dock-pronto').click()`);
+      await esperar(300);
+      const depois = JSON.stringify(JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8')).fixados);
+      const saiu = await js(`!document.body.classList.contains('editando-dock')`);
+      check('dock: "Pronto" sai da edição (ordem original de volta)', saiu && depois === antes, { saiu });
+    }
+
+    {
+      // abre um app da Store pelo caminho de verdade (shell:AppsFolder via ShellExecute) e fecha
+      const { execSync } = require('child_process');
+      const calc = () => { try { return /CalculatorApp/i.test(execSync('tasklist /fi "imagename eq CalculatorApp.exe" /nh', { encoding: 'utf8' })); } catch { return false; } };
+      const jaAberta = calc();
+      abrir({ tipo: 'app', valor: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' });
+      let abriu = false;
+      for (let i = 0; i < 24 && !abriu; i++) { await esperar(250); abriu = calc(); }
+      check('abre app pelo Menu Iniciar (Calculadora)', abriu, { jaAberta });
+      if (abriu && !jaAberta) {
+        try { execSync('taskkill /im CalculatorApp.exe /f', { stdio: 'ignore' }); } catch {}
+        // espera a janela sumir de vez para não atrapalhar a conferência do dock
+        for (let i = 0; i < 20 && w32.janelasDaBarra().some(j => /Calculadora|Calculator/i.test(j.titulo)); i++) await esperar(250);
+      }
     }
 
     for (let i = 0; i < 40; i++) { const e = estado(); if (e.clima && e.ultimaGpu !== null) break; await esperar(250); }

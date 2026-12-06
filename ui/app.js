@@ -157,15 +157,22 @@ function desenharDock() {
   const fixados = (estado.config.fixados || [])
     .map(n => estado.apps.find(a => a.nome.toLowerCase() === n.toLowerCase()))
     .filter(Boolean);
-  if (!fixados.length) { dock.appendChild(el('span', 'vazio', 'Fixe apps aqui com Ctrl+Enter nos resultados')); return; }
   fixadosDock = fixados;
+  if (!fixados.length) { dock.appendChild(el('span', 'vazio', editando ? 'Clique em “+ Adicionar app”' : 'Clique direito aqui para editar o dock')); return; }
   for (const a of fixados) {
     const b = el('button');
     b.dataset.nome = a.nome;
+    b.draggable = editando;
     if (a.icone) { const img = el('img'); img.src = estado.icones + a.icone; img.alt = a.nome; b.appendChild(img); }
     else b.appendChild(el('span', 'letra', a.nome[0].toUpperCase()));
     const abrirNovo = () => window.nexo.enviar('abrir', { tipo: 'app', nome: a.nome, id: a.id, alvo: { tipo: 'app', valor: a.id } });
+    const x = el('span', 'x', '×');
+    x.title = 'Tirar do dock';
+    x.addEventListener('click', e => { e.stopPropagation(); alternarFixado(a.nome); });
+    b.appendChild(x);
+    ligarArrasto(b, a.nome);
     b.addEventListener('click', e => {
+      if (editando) return;
       const js = janelasDe(a);
       if (!js.length || e.shiftKey) return abrirNovo();              // fechado (ou Shift+clique): abre
       // aberto: como na barra do Windows — alterna; com várias janelas, vai passando por elas
@@ -173,7 +180,7 @@ function desenharDock() {
       const alvo = js.length > 1 && iAtiva >= 0 ? js[(iAtiva + 1) % js.length] : js[0];
       window.nexo.enviar('janela', { acao: 'alternar', hwnd: alvo.hwnd });
     });
-    b.addEventListener('auxclick', e => { if (e.button === 1) abrirNovo(); }); // botão do meio: nova janela
+    b.addEventListener('auxclick', e => { if (e.button === 1 && !editando) abrirNovo(); }); // botão do meio: nova janela
     dock.appendChild(b);
   }
   marcarAbertos();
@@ -239,7 +246,8 @@ function desenharResultados() {
     li.appendChild(txt);
     const tipo = el('span', 'tipo');
     if (r.tipo === 'app' && fixados.has(r.nome.toLowerCase())) tipo.appendChild(el('span', 'fixado', '● no dock'));
-    tipo.appendChild(document.createTextNode(i === sel ? '↵ ' + (r.tipo === 'calc' ? 'copiar' : 'abrir') : ROTULO[r.tipo]));
+    const verbo = editando ? (fixados.has((r.nome || '').toLowerCase()) ? 'tirar' : 'fixar') : (r.tipo === 'calc' ? 'copiar' : 'abrir');
+    tipo.appendChild(document.createTextNode(i === sel && (!editando || r.tipo === 'app') ? '↵ ' + verbo : ROTULO[r.tipo]));
     li.appendChild(tipo);
     li.addEventListener('mousemove', () => { if (sel !== i) { sel = i; desenharResultados(); } });
     li.addEventListener('click', () => executar(r));
@@ -251,6 +259,7 @@ function desenharResultados() {
 }
 function executar(r) {
   if (!r) return;
+  if (editando) { if (r.tipo === 'app') { alternarFixado(r.nome); q.select(); } return; }
   if (r.tipo === 'calc') {
     window.nexo.enviar('copiar', r.valor);
     const sub = lista.querySelector('li.sel .sub');
@@ -281,6 +290,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     e.preventDefault();
     if (DESK && [...document.querySelectorAll('.menu')].some(m => !m.hidden)) { fecharMenus(); return; }
+    if (editando && !q.value) { sairEdicao(); return; }
     if (q.value) { q.value = ''; desenharResultados(); q.focus(); }
     else window.nexo.enviar('esconder');
   } else if (document.activeElement !== q && document.activeElement !== $('#nota') && e.key.length === 1 && !e.ctrlKey && !e.altKey) {
@@ -322,6 +332,7 @@ window.nexo.on('foco', () => { document.body.classList.add('elevado'); q.focus()
 window.nexo.on('desfoco', () => {
   document.body.classList.remove('elevado');
   fecharMenus();
+  if (editando) sairEdicao(true);
   if (q.value) { q.value = ''; desenharResultados(); }
 });
 
@@ -338,8 +349,15 @@ function desenharJanelas() {
     b.dataset.nome = j.titulo.length > 60 ? j.titulo.slice(0, 57) + '…' : j.titulo;
     if (j.icone) { const img = el('img'); img.src = j.icone; img.alt = ''; b.appendChild(img); }
     else b.appendChild(el('span', 'letra', (j.app || j.titulo || '?')[0].toUpperCase()));
-    b.addEventListener('click', () => window.nexo.enviar('janela', { acao: 'alternar', hwnd: j.hwnd }));
-    b.addEventListener('auxclick', e => { if (e.button === 1) window.nexo.enviar('janela', { acao: 'fechar', hwnd: j.hwnd }); });
+    const app = editando ? appDaJanela(j) : null;
+    if (app) {
+      const mais = el('span', 'x mais', '+');
+      mais.title = 'Fixar ' + app.nome + ' no dock';
+      mais.addEventListener('click', e => { e.stopPropagation(); alternarFixado(app.nome); });
+      b.appendChild(mais);
+    } else if (editando) b.classList.add('nao-fixavel');
+    b.addEventListener('click', () => { if (!editando) window.nexo.enviar('janela', { acao: 'alternar', hwnd: j.hwnd }); });
+    b.addEventListener('auxclick', e => { if (e.button === 1 && !editando) window.nexo.enviar('janela', { acao: 'fechar', hwnd: j.hwnd }); });
     box.appendChild(b);
   }
 }
@@ -386,8 +404,71 @@ document.querySelectorAll('.menu button').forEach(b => b.addEventListener('click
     return;
   }
   fecharMenus();
+  if (b.dataset.acao === 'editar-dock') return entrarEdicao();
   window.nexo.enviar('acao', b.dataset.acao);
 }));
+
+// ---------- editar o dock ----------
+// Clique direito no dock (ou ⚙ > Editar dock): × tira, arrastar reordena, + fixa janela aberta,
+// "+ Adicionar app" usa a busca (Enter fixa/tira).
+var editando = false;
+const DICA_NORMAL = $('#dica-busca').innerHTML;
+function entrarEdicao() {
+  if (editando) return;
+  editando = true;
+  document.body.classList.add('editando-dock');
+  if (DESK) window.nexo.enviar('acao', 'elevar');
+  $('#dica-busca').innerHTML = 'Editando o dock · <kbd>Enter</kbd> ou clique fixa/tira o app · <kbd>Esc</kbd> termina';
+  desenharDock(); desenharJanelas(); desenharResultados();
+}
+function sairEdicao(jaAbaixou) {
+  if (!editando) return;
+  editando = false;
+  document.body.classList.remove('editando-dock');
+  $('#dica-busca').innerHTML = DICA_NORMAL;
+  desenharDock(); desenharJanelas();
+  if (q.value) { q.value = ''; desenharResultados(); }
+  if (DESK && !jaAbaixou) window.nexo.enviar('esconder');
+}
+function appDaJanela(j) {
+  return estado.apps.find(a => norm(a.nome) === norm(APELIDOS[(j.app || '').toLowerCase()] || '')) || estado.apps.find(a => combina(a, j)) || null;
+}
+let arrastando = null;
+function ligarArrasto(b, nome) {
+  const limpar = () => document.querySelectorAll('#fixos .antes, #fixos .depois').forEach(x => x.classList.remove('antes', 'depois'));
+  const depois = (e) => { const r = b.getBoundingClientRect(); return e.clientX > r.left + r.width / 2; };
+  b.addEventListener('dragstart', e => {
+    if (!editando) { e.preventDefault(); return; }
+    arrastando = nome; b.classList.add('arrastando');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', nome);
+  });
+  b.addEventListener('dragend', () => { arrastando = null; b.classList.remove('arrastando'); limpar(); });
+  b.addEventListener('dragover', e => {
+    if (!arrastando || arrastando === nome) return;
+    e.preventDefault();
+    limpar(); b.classList.add(depois(e) ? 'depois' : 'antes');
+  });
+  b.addEventListener('drop', e => {
+    e.preventDefault(); limpar();
+    if (!arrastando || arrastando === nome) return;
+    const nomes = fixadosDock.map(a => a.nome).filter(n => n !== arrastando);
+    nomes.splice(nomes.indexOf(nome) + (depois(e) ? 1 : 0), 0, arrastando);
+    salvarOrdem(nomes);
+  });
+}
+async function salvarOrdem(nomes) {
+  // mantém no fim os fixados que não estão na lista de apps agora (não somem por estarem desinstalados/sem índice)
+  const vis = new Set(nomes.map(n => n.toLowerCase()));
+  const resto = (estado.config.fixados || []).filter(n => !vis.has(n.toLowerCase()) && !fixadosDock.some(a => a.nome.toLowerCase() === n.toLowerCase()));
+  estado.config.fixados = await window.nexo.salvarFixados([...nomes, ...resto]);
+  desenharDock();
+}
+$('#dock').addEventListener('contextmenu', e => { e.preventDefault(); entrarEdicao(); });
+$('#b-dock-pronto').addEventListener('click', () => sairEdicao());
+$('#b-dock-add').addEventListener('click', () => { q.focus(); q.select(); if (!q.value) q.placeholder = 'Digite o nome do app para fixar…'; });
+q.addEventListener('blur', () => { if (!editando) q.placeholder = PLACEHOLDER; });
+const PLACEHOLDER = q.placeholder;
 document.addEventListener('click', () => fecharMenus());
 window.nexo.on('apps', apps => { estado.apps = apps; desenharDock(); if (q.value) desenharResultados(); });
 

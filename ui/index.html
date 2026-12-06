@@ -71,13 +71,17 @@
 
       <section id="resultados" hidden>
         <ul id="lista"></ul>
-        <p class="dica"><kbd>↑</kbd><kbd>↓</kbd> navegar · <kbd>Enter</kbd> abrir · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> fixar no dock · <kbd>Esc</kbd> fechar</p>
+        <p class="dica" id="dica-busca"><kbd>↑</kbd><kbd>↓</kbd> navegar · <kbd>Enter</kbd> abrir · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> fixar no dock · <kbd>Esc</kbd> fechar</p>
       </section>
     </main>
 
     <footer id="dock">
       <div id="fixos"></div>
       <div id="abertas" hidden></div>
+      <div id="editar-acoes">
+        <button class="texto" id="b-dock-add">+ Adicionar app</button>
+        <button class="texto pronto" id="b-dock-pronto">Pronto</button>
+      </div>
     </footer>
 
     <nav id="acoes" hidden>
@@ -97,6 +101,7 @@
         <button id="b-nexo" title="Nexo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
         <div class="menu" id="m-nexo" hidden>
           <button data-acao="gerenciador">Gerenciador de Tarefas</button>
+          <button data-acao="editar-dock">Editar dock</button>
           <button data-acao="config">Editar configuração</button>
           <hr>
           <button data-acao="shell-ligar" id="i-shell-ligar" data-confirmar>Usar Nexo no lugar do Windows (próximo login)</button>

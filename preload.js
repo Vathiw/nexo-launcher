@@ -8,4 +8,5 @@ contextBridge.exposeInMainWorld('nexo', {
   enviar: (canal, d) => { if (CANAIS_OUT.includes(canal)) ipcRenderer.send(canal, d); },
   estado: () => ipcRenderer.invoke('estado'),
   fixar: nome => ipcRenderer.invoke('fixar', nome),
+  salvarFixados: lista => ipcRenderer.invoke('fixados', lista),
 });

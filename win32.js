@@ -6,6 +6,7 @@ const path = require('path');
 const user32 = koffi.load('user32.dll');
 const dwm = koffi.load('dwmapi.dll');
 const k32 = koffi.load('kernel32.dll');
+const sh32 = koffi.load('shell32.dll');
 
 const EnumProc = koffi.proto('bool __stdcall NexoEnumProc(intptr_t hwnd, intptr_t lp)');
 const f = {
@@ -19,6 +20,7 @@ const f = {
   GetClassNameW: user32.func('int __stdcall GetClassNameW(intptr_t hwnd, _Out_ void *buf, int max)'),
   GetWindow: user32.func('intptr_t __stdcall GetWindow(intptr_t hwnd, uint32_t cmd)'),
   GetWindowLongPtrW: user32.func('intptr_t __stdcall GetWindowLongPtrW(intptr_t hwnd, int idx)'),
+  SetWindowLongPtrW: user32.func('intptr_t __stdcall SetWindowLongPtrW(intptr_t hwnd, int idx, intptr_t v)'),
   GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(intptr_t hwnd, _Out_ void *pid)'),
   GetWindowRect: user32.func('bool __stdcall GetWindowRect(intptr_t hwnd, _Out_ void *rect)'),
   GetForegroundWindow: user32.func('intptr_t __stdcall GetForegroundWindow()'),
@@ -33,8 +35,14 @@ const f = {
   MonitorFromWindow: user32.func('intptr_t __stdcall MonitorFromWindow(intptr_t hwnd, uint32_t flags)'),
   GetMonitorInfoW: user32.func('bool __stdcall GetMonitorInfoW(intptr_t mon, _Inout_ void *info)'),
   keybd_event: user32.func('void __stdcall keybd_event(uint8_t vk, uint8_t scan, uint32_t flags, uintptr_t extra)'),
+  AttachThreadInput: user32.func('bool __stdcall AttachThreadInput(uint32_t a, uint32_t b, bool attach)'),
+  BringWindowToTop: user32.func('bool __stdcall BringWindowToTop(intptr_t hwnd)'),
+  GetCurrentThreadId: k32.func('uint32_t __stdcall GetCurrentThreadId()'),
+  SendInput: user32.func('uint32_t __stdcall SendInput(uint32_t n, void *inputs, int size)'),
   GetShellWindow: user32.func('intptr_t __stdcall GetShellWindow()'),
   SetShellWindow: user32.func('bool __stdcall SetShellWindow(intptr_t hwnd)'),
+  DwmSetWindowAttribute: dwm.func('long __stdcall DwmSetWindowAttribute(intptr_t hwnd, uint32_t attr, void *val, uint32_t size)'),
+  ShellExecuteW: sh32.func('intptr_t __stdcall ShellExecuteW(intptr_t hwnd, str16 op, str16 file, str16 params, str16 dir, int show)'),
   DwmGetWindowAttribute: dwm.func('long __stdcall DwmGetWindowAttribute(intptr_t hwnd, uint32_t attr, _Out_ void *out, uint32_t size)'),
   OpenProcess: k32.func('intptr_t __stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)'),
   CloseHandle: k32.func('bool __stdcall CloseHandle(intptr_t h)'),
@@ -149,11 +157,22 @@ function ativar(hwnd) {
   f.SwitchToThisWindow(hwnd, true);
   f.SetForegroundWindow(hwnd);
   if (Number(f.GetForegroundWindow()) !== Number(hwnd)) {
-    // trava de foco do Windows: só quem recebeu a última tecla pode trocar o foco.
-    // Um toque de Alt "sintético" libera a troca (técnica padrão; o Alt solto cai na nossa janela).
-    f.keybd_event(0x12 /* VK_MENU */, 0, 0, 0);
+    // trava de foco do Windows: só o processo que gerou a última entrada pode trocar o foco.
+    // Um "movimento de mouse" vazio (0,0) libera a troca sem efeito nenhum (técnica do PowerToys).
+    // Antes era um toque de Alt: quando o Alt caía na janela do Nexo, o Windows entrava no "modo menu"
+    // e o Nexo congelava até a próxima tecla/clique.
+    f.SendInput(1, Buffer.alloc(40) /* INPUT { type = INPUT_MOUSE, tudo zero } */, 40);
     f.SetForegroundWindow(hwnd);
-    f.keybd_event(0x12, 0, 0x2 /* KEYEVENTF_KEYUP */, 0);
+  }
+  if (Number(f.GetForegroundWindow()) !== Number(hwnd)) {
+    // último recurso: "gruda" na fila de entrada de quem está em foco e pede a troca de lá
+    const fg = f.GetForegroundWindow();
+    const outro = fg ? f.GetWindowThreadProcessId(fg, Buffer.alloc(4)) : 0, eu = f.GetCurrentThreadId();
+    if (outro && outro !== eu && f.AttachThreadInput(eu, outro, true)) {
+      f.BringWindowToTop(hwnd);
+      f.SetForegroundWindow(hwnd);
+      f.AttachThreadInput(eu, outro, false);
+    }
   }
   return Number(f.GetForegroundWindow()) === Number(hwnd);
 }
@@ -228,6 +247,33 @@ function areaDeTrabalho() {
   return { x: b.readInt32LE(0), y: b.readInt32LE(4), r: b.readInt32LE(8), b: b.readInt32LE(12) };
 }
 
+// ---------- tela cheia de verdade ----------
+// O Electron deixa estilo de moldura (WS_CAPTION) na janela sem borda: o Windows então desloca o conteúdo
+// ~7 px, arredonda os cantos e desenha uma borda de 1 px. Aqui tiramos a moldura e cobrimos o monitor exato.
+const GWL_STYLE = -16, SWP_FRAMECHANGED = 0x20;
+const WS_POPUP = 0x80000000, MOLDURA = 0x00C00000 /* CAPTION */ | 0x00040000 /* THICKFRAME */ | 0x00080000 /* SYSMENU */ | 0x00030000 /* MIN/MAXBOX */;
+function cobrirMonitor(hwnd, r) {
+  const st = Number(f.GetWindowLongPtrW(hwnd, GWL_STYLE)) >>> 0;
+  const novo = ((st & ~MOLDURA) | WS_POPUP) >>> 0;
+  if (novo !== st) f.SetWindowLongPtrW(hwnd, GWL_STYLE, novo);
+  const v = Buffer.alloc(4);
+  v.writeUInt32LE(1); f.DwmSetWindowAttribute(hwnd, 33 /* WINDOW_CORNER_PREFERENCE */, v, 4);    // 1 = cantos retos
+  v.writeUInt32LE(0xFFFFFFFE); f.DwmSetWindowAttribute(hwnd, 34 /* BORDER_COLOR */, v, 4);      // sem borda
+  f.SetWindowPos(hwnd, 0, r.x, r.y, r.width, r.height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  return areaVisivel(hwnd);
+}
+// o que aparece de fato na tela (sem as bordas invisíveis)
+function areaVisivel(hwnd) {
+  const b = Buffer.alloc(16);
+  if (f.DwmGetWindowAttribute(hwnd, 9 /* EXTENDED_FRAME_BOUNDS */, b, 16) !== 0) return null;
+  const x = b.readInt32LE(0), y = b.readInt32LE(4);
+  return { x, y, width: b.readInt32LE(8) - x, height: b.readInt32LE(12) - y };
+}
+
+// Abre "shell:AppsFolder\...", pastas, sites... direto pelo ShellExecute (não depende do Explorer estar rodando).
+// Retorno > 32 = deu certo.
+const abrirShell = alvo => Number(f.ShellExecuteW(0, null, alvo, null, null, 1 /* SW_SHOWNORMAL */));
+
 const virarShell =hwnd => f.SetShellWindow(hwnd);
 const temShell = () => Number(f.GetShellWindow()) !== 0;
 const explorerEhShell = () => !!f.FindWindowW('Shell_TrayWnd', null);
@@ -235,6 +281,7 @@ const explorerEhShell = () => !!f.FindWindowW('Shell_TrayWnd', null);
 module.exports = {
   pcBloqueado: () => /LockApp\.exe$/i.test(exeDe(pidDe(f.GetForegroundWindow())) || ''),
   janelasDaBarra, coberta, ativar, alternarJanela, fechar, minimizar, paraOFundo, forcarFundo,
+  cobrirMonitor, areaVisivel, abrirShell,
   esconderBarra, mostrarBarra, barraVisivel, temJanelaAbaixo, areaDeTrabalho, virarShell, temShell, explorerEhShell,
   foreground: () => Number(f.GetForegroundWindow()),
   nomeExe: exe => path.basename(exe || '').replace(/\.exe$/i, ''),
