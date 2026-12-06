@@ -18,5 +18,8 @@
     "Terminal"
   ],
   "esconderAoPerderFoco": true,
-  "aceleracaoGpu": false
+  "aceleracaoGpu": false,
+  "teclaWin": true,
+  "dockFlutuante": true,
+  "buscaMonitor": "secundario"
 }

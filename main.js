@@ -66,6 +66,8 @@ const PADRAO = {
   fixados: ['Explorador de Arquivos', 'Brave', 'Discord', 'Steam', 'Visual Studio Code', 'League of Legends', 'Bloco de notas'],
   esconderAoPerderFoco: true,
   aceleracaoGpu: false,
+  teclaWin: true,             // tecla Win sozinha abre o Nexo (Win+algo continua normal; em tela cheia a Win funciona como sempre)
+  dockFlutuante: true,        // modo desktop: mouse na borda de baixo do monitor mostra o dock por cima das janelas
   buscaMonitor: 'secundario', // modo desktop c/ 2+ monitores: onde o Ctrl+Space abre a busca: 'secundario' | 'mouse' | 'principal'
 };
 function lerJson(arq, padrao) {
@@ -285,6 +287,14 @@ async function acao(nome) {
     case 'shell-desligar': await definirShell(false); enviarModo(); break;
     case 'voltar-windows': await voltarAoWindows(); break;
     case 'elevar': if (DESKTOP && !elevado) elevar(); break;
+    case 'volume-mais': w32sempre().teclaMidia(0xAF, 5); break;   // +10%
+    case 'volume-menos': w32sempre().teclaMidia(0xAE, 5); break;  // -10%
+    case 'mudo': w32sempre().teclaMidia(0xAD); break;
+    case 'tela-principal': log('telas: só a principal', w32sempre().topologiaTelas('principal')); break;
+    case 'telas-estender': log('telas: estender', w32sempre().topologiaTelas('estender')); break;
+    default:
+      if (/^audio:/.test(nome)) definirAudio(nome.slice(6));
+      break;
     case 'sair':
       if (MODO_SHELL) await voltarAoWindows(); else app.quit();
       break;
@@ -306,10 +316,16 @@ function enviar(canal, dados) {
   if (win && !win.isDestroyed()) win.webContents.send(canal, dados);
   if (busca2 && !busca2.isDestroyed() && CANAIS_BUSCA2.includes(canal)) busca2.webContents.send(canal, dados);
 }
+// mudou o dock (fixar/tirar/reordenar): todas as janelas do Nexo redesenham
+function avisarFixados() {
+  for (const wc of [win, busca2, ...[...docks.values()].map(k => k.win)]) {
+    if (wc && !wc.isDestroyed()) wc.webContents.send('fixados', config.fixados);
+  }
+}
 
 function estadoUi(paraBusca2) {
   return {
-    config, apps, uso, nota: lerNota(), icones: urlArquivo(ICONES) + '/',
+    config, apps, uso, nota: lerNota(), icones: urlArquivo(ICONES) + '/', audios, recentes: pastasRecentes(),
     modo: paraBusca2 ? { desktop: false } : { desktop: DESKTOP, shell: MODO_SHELL, barraOculta: barraOculta(), fundo: urlFundo() },
   };
 }
@@ -344,8 +360,11 @@ function criarBusca2() {
   return new Promise(r => busca2.webContents.once('did-finish-load', r));
 }
 const busca2Visivel = () => !!busca2 && !busca2.isDestroyed() && busca2.isVisible();
+let timerBusca2 = null;
 async function mostrarBusca2(d) {
+  clearTimeout(timerBusca2);
   if (!busca2 || busca2.isDestroyed()) await criarBusca2();
+  listarAudios();
   const [w, h] = busca2.getSize(), wa = d.workArea;
   busca2.setPosition(Math.round(wa.x + (wa.width - w) / 2), Math.round(wa.y + (wa.height - h) / 2.3));
   busca2Em = Date.now();
@@ -360,11 +379,75 @@ async function mostrarBusca2(d) {
 }
 function esconderBusca2() {
   if (!busca2Visivel()) return;
+  clearTimeout(timerBusca2);
+  timerBusca2 = setTimeout(liberarBusca2, 5 * 60 * 1000); // 5 min sem uso: fecha e devolve a memória
   busca2.hide();
   busca2.webContents.send('escondido');
   if (!visivel) { clearInterval(timerSistema); pausarSensores(); } // a tela principal está coberta: nada mais usa os sensores
 }
+function liberarBusca2() {
+  if (!busca2 || busca2.isDestroyed() || busca2.isVisible()) return;
+  busca2.destroy(); busca2 = null; hwndBusca2 = 0;
+  log('busca do monitor extra fechada (sem uso há 5 min)');
+}
 const daBusca2 = e => !!busca2 && !busca2.isDestroyed() && e.sender === busca2.webContents;
+const doDock = e => [...docks.values()].find(k => !k.win.isDestroyed() && e.sender === k.win.webContents) || null;
+
+// ---------- extras da busca: saídas de áudio e pastas recentes ----------
+let audios = [], audiosEm = 0;
+function listarAudios(forcar) {
+  if (!forcar && Date.now() - audiosEm < 2 * 60 * 1000) return;
+  audiosEm = Date.now();
+  execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(BASE, 'helpers', 'audio.ps1')],
+    { windowsHide: true, encoding: 'utf8', timeout: 15000 }, (e, out) => {
+      if (e) { log('saídas de áudio:', e.message.slice(0, 200)); return; }
+      try { const l = JSON.parse(out.trim()); audios = Array.isArray(l) ? l : [l]; enviarAuxiliares('audios', audios); } catch {}
+    });
+}
+function definirAudio(id) {
+  const alvo = audios.find(a => a.id === id);
+  execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(BASE, 'helpers', 'audio.ps1'), '-Definir', id],
+    { windowsHide: true, timeout: 15000 }, e => { log('saída de áudio:', alvo ? alvo.nome : id, e ? 'FALHOU ' + e.message.slice(0, 200) : 'ok'); listarAudios(true); });
+}
+function enviarAuxiliares(canal, dados) {
+  for (const wc of [win, busca2]) if (wc && !wc.isDestroyed()) wc.webContents.send(canal, dados);
+}
+// pastas recentes: atalhos em Recent (se o Windows estiver registrando) + Acesso Rápido do Explorer
+// (fixadas e frequentes). Lido em segundo plano; a busca usa a última lista.
+let recentes = [], recentesEm = 0, lendoRecentes = false;
+function pastasRecentes() {
+  if (!lendoRecentes && Date.now() - recentesEm > 60 * 1000) atualizarRecentes();
+  return recentes;
+}
+function atualizarRecentes() {
+  lendoRecentes = true; recentesEm = Date.now();
+  const vistos = new Set(), lista = [];
+  const add = (caminho, nome, origem) => {
+    if (!caminho || vistos.has(caminho.toLowerCase()) || lista.length >= 15) return;
+    vistos.add(caminho.toLowerCase());
+    lista.push({ nome: nome || path.basename(caminho) || caminho, caminho, origem });
+  };
+  const dir = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Recent');
+  try {
+    const lnks = fs.readdirSync(dir).filter(n => /\.lnk$/i.test(n))
+      .map(n => { try { return { n, t: fs.statSync(path.join(dir, n)).mtimeMs }; } catch { return null; } })
+      .filter(Boolean).sort((a, b) => b.t - a.t).slice(0, 80);
+    for (const { n } of lnks) {
+      let alvo = '';
+      try { alvo = shell.readShortcutLink(path.join(dir, n)).target; } catch { continue; }
+      try { if (alvo && fs.statSync(alvo).isDirectory()) add(alvo, null, 'recente'); } catch {}
+    }
+  } catch (e) { log('pastas recentes:', e.message); }
+  const ps = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $s=New-Object -ComObject Shell.Application; " +
+    "@($s.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object { $_.IsFolder -and $_.Path -match '^[A-Za-z]:[^:]' } | " +
+    "ForEach-Object { [pscustomobject]@{ nome = $_.Name; caminho = $_.Path } }) | ConvertTo-Json -Compress";
+  execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, encoding: 'utf8', timeout: 15000 }, (e, out) => {
+    if (e) log('acesso rápido:', e.message.slice(0, 200));
+    else try { const l = JSON.parse(out.trim() || '[]'); for (const x of Array.isArray(l) ? l : [l]) add(x.caminho, x.nome, 'rapido'); } catch {}
+    lendoRecentes = false;
+    if (JSON.stringify(lista) !== JSON.stringify(recentes)) { recentes = lista; enviarAuxiliares('recentes', recentes); }
+  });
+}
 async function enviarModo() {
   enviar('modo', { desktop: DESKTOP, shell: MODO_SHELL, barraOculta: barraOculta(), shellNoLogin: await shellNoLogin(), fundo: urlFundo() });
   enviarSecundarias('modo', { fundo: urlFundo(), cor: config.cor });
@@ -446,6 +529,116 @@ function criarDesktop() {
   setInterval(vigiar, 1000);
 }
 
+// ---------- dock flutuante ----------
+// Mouse parado na borda de baixo de um monitor (~0,15 s) => o dock sobe por cima das janelas (estilo Mac).
+// Some quando o mouse sai. Não aparece com jogo/vídeo em tela cheia, nem quando o dock do Nexo já está à vista.
+const docks = new Map(); // display.id -> { win, display, aberto, pronto, tam, foraDesde, usadoEm }
+const bordaDesde = new Map();
+const algumDockAberto = () => [...docks.values()].some(k => k.aberto);
+const ALTURA_PADRAO_DOCK = 130;
+function criarDock(d) {
+  const w = new BrowserWindow({
+    x: d.bounds.x, y: d.bounds.y + d.bounds.height - ALTURA_PADRAO_DOCK, width: Math.min(900, d.bounds.width), height: ALTURA_PADRAO_DOCK,
+    show: false, frame: false, transparent: true, resizable: false, movable: false, minimizable: false, maximizable: false,
+    fullscreenable: false, skipTaskbar: true, alwaysOnTop: true, focusable: false, hasShadow: false,
+    backgroundColor: '#00000000', title: 'Nexo — dock',
+    webPreferences: { preload: path.join(BASE, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false },
+  });
+  w.setAlwaysOnTop(true, 'pop-up-menu');
+  const k = { win: w, display: d, aberto: false, pronto: false, tam: null, foraDesde: 0, usadoEm: Date.now() };
+  docks.set(d.id, k);
+  w.loadFile(path.join(BASE, 'ui', 'index.html'), { query: { modo: 'dock' } });
+  w.webContents.once('did-finish-load', () => { k.pronto = true; if (k.querAbrir) abrirDock(d); });
+  w.on('close', e => { if (!app.sair && !k.removendo) e.preventDefault(); });
+  return k;
+}
+function posicionarDock(k) {
+  if (!k.tam || k.win.isDestroyed()) return;
+  const b = k.display.bounds, w = Math.min(k.tam.w, b.width), h = Math.min(k.tam.h, 400);
+  k.win.setBounds({ x: Math.round(b.x + (b.width - w) / 2), y: b.y + b.height - h, width: w, height: h });
+}
+function abrirDock(d) {
+  const k = docks.get(d.id) || criarDock(d);
+  k.display = d;
+  if (!k.pronto) { k.querAbrir = true; return; }
+  k.querAbrir = false;
+  if (k.aberto) return;
+  k.aberto = true; k.foraDesde = 0; k.usadoEm = Date.now();
+  posicionarDock(k);
+  atualizarJanelas(true);
+  k.win.showInactive();
+  k.win.moveTop();
+  k.win.webContents.send('dock-abrir');
+}
+function fecharDock(k) {
+  if (!k.aberto) return;
+  k.aberto = false; k.usadoEm = Date.now();
+  if (k.win.isDestroyed()) return;
+  k.win.webContents.send('dock-fechar');
+  setTimeout(() => { if (!k.aberto && !k.win.isDestroyed()) k.win.hide(); }, 220); // depois da animação de descer
+}
+function fecharDocks() { for (const k of docks.values()) fecharDock(k); bordaDesde.clear(); }
+function liberarDock(k) {
+  k.removendo = true;
+  if (!k.win.isDestroyed()) k.win.destroy();
+  docks.delete(k.display.id);
+}
+// o dock do próprio Nexo (no fundo) está escondido atrás de janelas nesse monitor?
+function dockDoNexoCoberto(d) {
+  const faixa = screen.dipToScreenRect(null, { x: d.bounds.x, y: d.bounds.y + d.bounds.height - 100, width: d.bounds.width, height: 100 });
+  if (d.id === screen.getPrimaryDisplay().id) return !elevado && w32.coberta(hwnd, faixa, 0.15);
+  const s = secundarias.get(d.id);
+  return !s || w32.coberta(s.hwnd, faixa, 0.15);
+}
+let vigiaMousePausado = false; // só o autoteste pausa
+function vigiarMouse() {
+  if (vigiaMousePausado) return;
+  if (modoJogo || elevado || busca2Visivel()) { if (algumDockAberto()) fecharDocks(); return; }
+  const p = screen.getCursorScreenPoint(), agora = Date.now();
+  for (const d of screen.getAllDisplays()) {
+    const b = d.bounds, k = docks.get(d.id);
+    const naBorda = p.x >= b.x && p.x < b.x + b.width && p.y >= b.y + b.height - 2 && p.y < b.y + b.height;
+    if (k && k.aberto) {
+      const r = k.win.getBounds();
+      const dentro = p.x >= r.x - 24 && p.x < r.x + r.width + 24 && p.y >= r.y + 30 && p.y < b.y + b.height; // 30 px de cima = espaço das dicas
+      if (dentro || naBorda) k.foraDesde = 0;
+      else if (!k.foraDesde) k.foraDesde = agora;
+      else if (agora - k.foraDesde > 450) fecharDock(k);
+    } else if (naBorda) {
+      if (!bordaDesde.get(d.id)) bordaDesde.set(d.id, agora);
+      else if (agora - bordaDesde.get(d.id) >= 150 && dockDoNexoCoberto(d)) { bordaDesde.set(d.id, 0); abrirDock(d); }
+    } else bordaDesde.delete(d.id);
+  }
+}
+
+// ---------- tecla Win ----------
+// Processo à parte (helpers/teclawin.js) segura o gancho de teclado; aqui só recebemos "win".
+let teclaWin = null, quedasTeclaWin = 0;
+function iniciarTeclaWin(argsTeste = []) {
+  if (config.teclaWin === false) return;
+  const p = spawn(process.execPath, [path.join(BASE, 'helpers', 'teclawin.js'), String(process.pid), ...argsTeste],
+    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  teclaWin = p;
+  let buf = '';
+  p.stdout.on('data', d => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (l === 'pronto') log('tecla Win: pronta');
+      else if (l === 'win') { log('tecla Win'); alternar(); }
+    }
+  });
+  p.stderr.on('data', d => log('tecla Win erro:', d.toString().slice(0, 300)));
+  p.on('exit', c => {
+    if (teclaWin === p) teclaWin = null;
+    if (app.sair || p.parado) return;
+    log('tecla Win: processo saiu', c);
+    if (++quedasTeclaWin <= 3) setTimeout(() => iniciarTeclaWin(argsTeste), 2000);
+  });
+}
+function pararTeclaWin() { if (teclaWin) { teclaWin.parado = true; teclaWin.kill(); teclaWin = null; } }
+
 // ---------- monitores extras ----------
 // Cada monitor além do principal ganha uma janela leve (papel de parede + relógio + janelas daquele monitor).
 // Sem isso, no modo shell (sem Explorer) os outros monitores ficariam pretos.
@@ -517,14 +710,25 @@ async function atualizarJanelas(forcar) {
   const ordenada = ordemJanelas.map(h => lista.find(j => j.hwnd === h));
   for (const j of ordenada) { j.icone = await iconeExe(j.exe); j.ativa = j.hwnd === fg; j.app = w32.nomeExe(j.exe); j.tela = displayDaJanela(j); }
   enviar('janelas', ordenada); // o principal mostra todas (como a barra do Windows)
+  const primId = screen.getPrimaryDisplay().id;
+  for (const k of docks.values()) if (k.pronto && !k.win.isDestroyed()) k.win.webContents.send('janelas', k.display.id === primId ? ordenada : ordenada.filter(j => j.tela === k.display.id));
   enviarSecundarias('janelas', s => ordenada.filter(j => j.tela === s.display.id));
 }
 let ordemJanelas = [];
 
 let ticks = 0;
+let modoJogo = null; // { titulo, exe } do jogo/vídeo em tela cheia em foco
 function vigiar() {
   if (!win || win.isDestroyed()) return;
   ticks++;
+  // modo jogo: tela cheia de outro programa em foco => solta o Ctrl+Space (no Valorant é agachar+pular)
+  // e o Nexo não aparece por cima (dock flutuante e busca ficam quietos)
+  const jogo = w32.telaCheiaEmFoco();
+  if (!!jogo !== !!modoJogo) {
+    modoJogo = jogo;
+    if (jogo) { if (atalhoAtual) globalShortcut.unregister(atalhoAtual); fecharDocks(); log('modo jogo: ligado', jogo.exe, jogo.titulo.slice(0, 60)); }
+    else { atalhoAtual = registrarAtalho(); log('modo jogo: desligado'); }
+  }
   const d = screen.getPrimaryDisplay().bounds;
   const coberta = !elevado && w32.coberta(hwnd, d);
   if (coberta && visivel) { visivel = false; clearInterval(timerSistema); pausarSensores(); enviar('escondido'); log('desktop coberto'); }
@@ -534,7 +738,8 @@ function vigiar() {
     const cob = w32.coberta(s.hwnd, s.display.bounds);
     if (cob !== s.coberta) { s.coberta = cob; s.win.webContents.send(cob ? 'escondido' : 'descoberto'); }
   }
-  if (visivel || ticks % 3 === 0) atualizarJanelas();
+  if (visivel || ticks % 3 === 0 || algumDockAberto()) atualizarJanelas();
+  for (const k of docks.values()) if (!k.aberto && Date.now() - k.usadoEm > 5 * 60 * 1000) liberarDock(k);
   if (barraOcultaPorNos && ticks % 3 === 0 && w32.barraVisivel()) w32.esconderBarra(screen.getPrimaryDisplay());
 }
 
@@ -558,6 +763,7 @@ function restaurarTudo() {
 }
 
 function elevar() {
+  listarAudios();
   anterior = w32.foreground();
   elevado = true;
   mostradoEm = Date.now();
@@ -608,6 +814,13 @@ function esconder() {
   clearInterval(timerSistema);
   pausarSensores();
 }
+// abre (sem fechar se já estiver aberta): usado pelo botão "Buscar no PC" do Stream Deck
+function abrirBusca() {
+  if (!DESKTOP) return visivel ? win.focus() : mostrar();
+  const d = monitorDaBusca();
+  if (d) return mostrarBusca2(d);
+  if (!elevado) elevar();
+}
 const alternar = () => {
   if (DESKTOP) {
     if (busca2Visivel()) return esconderBusca2();
@@ -621,18 +834,21 @@ const alternar = () => {
 function lerNota() { try { return fs.readFileSync(ARQ_NOTA, 'utf8'); } catch { return ''; } }
 
 // ---------- IPC ----------
-ipcMain.handle('estado', e => estadoUi(daBusca2(e)));
+ipcMain.handle('estado', e => estadoUi(daBusca2(e) || !!doDock(e)));
 ipcMain.on('abrir', (e, item) => {
   if (!item || !item.alvo) return;
   const chave = item.tipo === 'cmd' ? 'cmd:' + item.nome : item.id;
   if (chave && item.alvo.tipo !== 'acao') { uso[chave] = (uso[chave] || 0) + 1; salvarJson(ARQ_USO, uso); }
-  if (daBusca2(e)) { if (item.alvo.valor !== 'sair') esconderBusca2(); }
+  const fica = item.alvo.tipo === 'acao' && /^(volume-|mudo$)/.test(item.alvo.valor); // volume: dá para apertar várias vezes
+  if (doDock(e)) { /* dock flutuante: continua aberto enquanto o mouse estiver nele */ }
+  else if (daBusca2(e)) { if (item.alvo.valor !== 'sair' && !fica) esconderBusca2(); }
   else if (item.alvo.tipo !== 'acao') { if (DESKTOP) abaixar(false); else esconder(); }
   else if (!DESKTOP && item.alvo.valor !== 'sair') esconder();
   abrir(item.alvo);
 });
 ipcMain.on('copiar', (_, texto) => { clipboard.writeText(String(texto)); });
-ipcMain.on('esconder', e => (daBusca2(e) ? esconderBusca2() : esconder()));
+ipcMain.on('esconder', e => { const k = doDock(e); if (k) fecharDock(k); else if (daBusca2(e)) esconderBusca2(); else esconder(); });
+ipcMain.on('dock-tamanho', (e, t) => { const k = doDock(e); if (k && t && t.w > 0 && t.h > 0) { k.tam = { w: Math.ceil(t.w), h: Math.ceil(t.h) }; posicionarDock(k); } });
 ipcMain.on('midia', (_, cmd) => { if (sensores && ['play', 'proxima', 'anterior'].includes(cmd)) sensores.stdin.write(cmd + '\n'); });
 ipcMain.on('nota', (_, texto) => { try { fs.writeFileSync(ARQ_NOTA, String(texto).slice(0, 20000)); } catch {} });
 const ACOES_UI = ['elevar', 'bloquear', 'suspender', 'reiniciar', 'desligar', 'sair-conta', 'gerenciador', 'modo-desktop', 'modo-popup', 'barra', 'shell-ligar', 'shell-desligar', 'voltar-windows', 'sair', 'config'];
@@ -640,8 +856,9 @@ ipcMain.on('acao', (_, nome) => { if (ACOES_UI.includes(nome)) { log('ação', n
 ipcMain.on('janela', (e, p) => {
   if (!DESKTOP || !p || typeof p.hwnd !== 'number') return;
   if (daBusca2(e)) esconderBusca2();
-  if (elevado) { elevado = false; w32.paraOFundo(hwnd); enviar('desfoco'); }
+  if (elevado && !doDock(e)) { elevado = false; w32.paraOFundo(hwnd); enviar('desfoco'); }
   if (p.acao === 'alternar') w32.alternarJanela(p.hwnd);
+  else if (p.acao === 'ativar') w32.ativar(p.hwnd); // da busca: vai para a janela (sem minimizar se já estiver nela)
   else if (p.acao === 'fechar') w32.fechar(p.hwnd);
   setTimeout(() => atualizarJanelas(true), 150);
 });
@@ -651,6 +868,7 @@ ipcMain.handle('fixados', (_, lista) => {
   config.fixados = [...new Set(lista.filter(n => typeof n === 'string' && n.length > 0 && n.length < 200))].slice(0, 40);
   salvarJson(ARQ_CONFIG, config);
   log('dock editado:', config.fixados);
+  setTimeout(avisarFixados, 0);
   return config.fixados;
 });
 ipcMain.handle('fixar', (_, nome) => {
@@ -658,6 +876,7 @@ ipcMain.handle('fixar', (_, nome) => {
   f.has(nome) ? f.delete(nome) : f.add(nome);
   config.fixados = [...f];
   salvarJson(ARQ_CONFIG, config);
+  setTimeout(avisarFixados, 0);
   return config.fixados;
 });
 
@@ -696,8 +915,9 @@ function registrarAtalho() {
   return null;
 }
 
-app.on('second-instance', () => alternar());
-app.on('before-quit', () => { app.sair = true; restaurarTudo(); if (sensores) sensores.stdin.write('sair\n'); });
+let atalhoAtual = null;
+app.on('second-instance', (_e, argv) => (argv.includes('--buscar') ? abrirBusca() : alternar()));
+app.on('before-quit', () => { app.sair = true; pararTeclaWin(); restaurarTudo(); if (sensores) sensores.stdin.write('sair\n'); });
 app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', e => e.preventDefault());
 process.on('exit', restaurarTudo);
@@ -710,12 +930,21 @@ app.whenReady().then(async () => {
   if (DESKTOP && !MODO_SHELL && !SELFTEST) {
     app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ARGS_LOGIN });
   }
-  const atalho = registrarAtalho();
+  const atalho = atalhoAtual = registrarAtalho();
   if (MODO_SHELL) {
     // emergência: Ctrl+Alt+Shift+W volta para o Windows normal
     globalShortcut.register('Control+Alt+Shift+W', () => voltarAoWindows());
   }
+  if (MODO_SHELL) {
+    // sinal de vida para o supervisor: se parar (Nexo congelado), ele reinicia o Nexo
+    setInterval(() => { try { process.stdout.write('vivo\n'); } catch {} }, 5000);
+    const congelar = Number(process.env.NEXO_TESTE_CONGELAR || 0); // só para testar o supervisor
+    if (congelar) setTimeout(() => { log('TESTE: congelando de propósito'); for (;;) {} }, congelar * 1000);
+  }
+  if (DESKTOP && config.dockFlutuante !== false) setInterval(vigiarMouse, 100);
   if (!SELFTEST) {
+    iniciarTeclaWin();
+    setTimeout(listarAudios, 20000);
     aplicarBarraWindows();
     try { criarBandeja(); } catch (e) { log('sem bandeja:', e.message); }
     setTimeout(indexarApps, apps.length ? 15000 : 0);
@@ -723,7 +952,8 @@ app.whenReady().then(async () => {
   } else {
     require(DESKTOP ? './testes/selftest-desktop.js' : './testes/selftest.js')({ app, win, BASE, indexarApps, mostrar, esconder, atualizarClima, globalShortcut, atalho, log, abrir,
       DESKTOP, elevar, abaixar, w32, hwnd: () => hwnd, atualizarJanelas, secundarias,
-      alternar, busca2: () => busca2, hwndBusca2: () => hwndBusca2, monitorDaBusca,
+      alternar, busca2: () => busca2, hwndBusca2: () => hwndBusca2, monitorDaBusca, liberarBusca2, iniciarTeclaWin, pararTeclaWin,
+      abrirDock, fecharDocks, docks, dockDoNexoCoberto, pausarVigiaMouse: v => { vigiaMousePausado = v; }, abrirBusca, modoJogo: () => modoJogo,
       estado: () => ({ apps, ultimaMidia, ultimaGpu, clima, elevado, visivel }) });
   }
 });

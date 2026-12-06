@@ -4,7 +4,7 @@ const path = require('path');
 const { screen } = require('electron');
 
 module.exports = async function selftest(ctx) {
-  const { app, win, BASE, indexarApps, log, estado, elevar, abaixar, w32, hwnd, atalho, globalShortcut, secundarias, abrir, alternar, busca2, hwndBusca2, monitorDaBusca } = ctx;
+  const { app, win, BASE, indexarApps, log, estado, elevar, abaixar, w32, hwnd, atalho, globalShortcut, secundarias, abrir, alternar, busca2, hwndBusca2, monitorDaBusca, liberarBusca2, iniciarTeclaWin, pararTeclaWin, abrirDock, fecharDocks, docks, dockDoNexoCoberto, pausarVigiaMouse } = ctx;
   const SHOTS = path.join(BASE, 'testes', 'shots');
   fs.mkdirSync(SHOTS, { recursive: true });
   const esperar = ms => new Promise(r => setTimeout(r, ms));
@@ -142,7 +142,8 @@ module.exports = async function selftest(ctx) {
     check('busca focada', await js(`document.activeElement.id === 'q'`));
     await digitar('bra');
     const r = await js(`[...document.querySelectorAll('#lista li .nome')].map(n => n.textContent)`);
-    check('busca funciona e widgets continuam', r[0] === 'Brave' && await js(`!document.querySelector('#widgets').hidden`), r.slice(0, 3));
+    // a janela do Brave já aberta pode vir antes do app (de propósito: Enter vai direto para ela)
+    check('busca funciona e widgets continuam', (r[0] === 'Brave' || (r[1] === 'Brave' && /brave/i.test(r[0]))) && await js(`!document.querySelector('#widgets').hidden`), r.slice(0, 3));
     await foto('d2-busca');
     win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
     await esperar(150);
@@ -171,6 +172,90 @@ module.exports = async function selftest(ctx) {
       await alternar();
       await esperar(300);
       check('Ctrl+Space de novo fecha a busca do monitor extra', !b2.isVisible());
+
+      // sem uso por 5 min ela é fechada (aqui chamamos direto) e reabre normalmente depois
+      liberarBusca2();
+      check('busca do monitor extra: fecha quando fica sem uso', busca2() === null);
+    }
+
+    // tecla Win sozinha (aqui com F24, para não abrir o Menu Iniciar de verdade)
+    {
+      const koffi = require(path.join(BASE, 'node_modules', 'koffi'));
+      const SendInput = koffi.load('user32.dll').func('uint32_t __stdcall SendInput(uint32_t n, void *inputs, int size)');
+      const tecla = (vk, up) => { const b = Buffer.alloc(40); b.writeUInt32LE(1, 0); b.writeUInt16LE(vk, 8); b.writeUInt32LE(up ? 2 : 0, 12); SendInput(1, b, 40); };
+      iniciarTeclaWin(['--aceitar-injetadas', '--tecla-teste=135']);
+      await esperar(1500);
+      tecla(0x87); await esperar(50); tecla(0x87, true);
+      await esperar(1200);
+      const aberta = dBusca ? !!busca2() && busca2().isVisible() : estado().elevado;
+      check('tecla Win sozinha abre o Nexo', aberta, { doisMonitores: !!dBusca });
+      tecla(0x87); tecla(0x86); tecla(0x86, true); tecla(0x87, true); // "Win" + outra tecla: não conta
+      await esperar(800);
+      const continua = dBusca ? !!busca2() && busca2().isVisible() : estado().elevado;
+      check('Win + outra tecla não mexe no Nexo', continua === aberta);
+      pararTeclaWin();
+      if (dBusca) { if (busca2() && busca2().isVisible()) await alternar(); } else abaixar(false);
+      await esperar(300);
+    }
+
+    // busca: janelas abertas, comandos de volume/telas, saídas de áudio, pastas recentes
+    {
+      elevar(); await esperar(2500); // elevar também lista as saídas de áudio
+      const palavra = j => ((j.titulo.match(/[A-Za-zÀ-ú]{4,}/) || [''])[0]).toLowerCase();
+      const reais = w32.janelasDaBarra().filter(j => palavra(j));
+      if (reais.length) {
+        const nomeApp = palavra(reais[0]);
+        await digitar(nomeApp);
+        const r = await js(`[...document.querySelectorAll('#lista li')].map(li => li.className + ' | ' + li.querySelector('.nome').textContent)`);
+        check('busca mostra a janela aberta', r.some(x => /janela/.test(x)), { busca: nomeApp, r: r.slice(0, 4) });
+      }
+      await digitar('volume');
+      const vol = await js(`[...document.querySelectorAll('#lista .nome')].map(n => n.textContent)`);
+      check('busca: comandos de volume', vol.includes('Aumentar volume') && vol.includes('Diminuir volume'), vol);
+      await digitar('saida de audio');
+      const au = await js(`[...document.querySelectorAll('#lista .nome')].map(n => n.textContent)`);
+      check('busca: saídas de áudio', au.some(n => n.startsWith('Saída de áudio:')), au.slice(0, 4));
+      await digitar('pastas recentes');
+      const rec = await js(`[...document.querySelectorAll('#lista li.link .sub')].map(n => n.textContent)`);
+      check('busca: pastas recentes', rec.some(t => /^(Pasta recente|Acesso rápido)/.test(t)), rec.slice(0, 3));
+      await digitar('');
+      abaixar(false); await esperar(300);
+    }
+
+    // dock flutuante: sobe no pé do monitor, com os apps fixados, e desce
+    {
+      const dDock = screen.getAllDisplays().find(x => x.id !== screen.getPrimaryDisplay().id) || screen.getPrimaryDisplay();
+      pausarVigiaMouse(true);
+      abrirDock(dDock);
+      await esperar(1500);
+      const k = docks.get(dDock.id);
+      const r = k && k.win.getBounds(), b = dDock.bounds;
+      const info = k && await k.win.webContents.executeJavaScript(`({ aberto: document.body.classList.contains('dock-aberto'), fixos: document.querySelectorAll('#fixos button').length, busca: getComputedStyle(document.querySelector('#busca')).display })`, true);
+      check('dock flutuante: aparece no pé do monitor, centralizado', !!k && k.win.isVisible() && r.y + r.height === b.y + b.height && Math.abs((r.x + r.width / 2) - (b.x + b.width / 2)) <= 1 && info.aberto && info.fixos > 0 && info.busca === 'none', { r, b, info });
+      if (k) { const img = await Promise.race([k.win.webContents.capturePage(), esperar(3000).then(() => { throw new Error('capturePage do dock não respondeu'); })]); fs.writeFileSync(path.join(SHOTS, 'd0-dock-flutuante.png'), img.toPNG()); }
+      fecharDocks();
+      await esperar(500);
+      check('dock flutuante: some ao sair', !!k && !k.win.isVisible());
+      pausarVigiaMouse(false);
+
+      // gatilho de verdade: cursor na borda de baixo abre; cursor longe fecha
+      const koffi = require(path.join(BASE, 'node_modules', 'koffi'));
+      const SetCursorPos = koffi.load('user32.dll').func('bool __stdcall SetCursorPos(int x, int y)');
+      const antesMouse = screen.getCursorScreenPoint();
+      const fis = screen.dipToScreenPoint({ x: dDock.bounds.x + Math.round(dDock.bounds.width / 2), y: dDock.bounds.y + dDock.bounds.height - 1 });
+      if (!dockDoNexoCoberto(dDock)) log('AVISO dock do Nexo visível nesse monitor: o flutuante não precisa aparecer; pulando o gatilho do mouse');
+      else {
+        SetCursorPos(fis.x, fis.y);
+        await esperar(900);
+        const k2 = docks.get(dDock.id);
+        check('dock flutuante: mouse na borda de baixo abre', !!k2 && k2.aberto && k2.win.isVisible());
+        const longe = screen.dipToScreenPoint({ x: dDock.bounds.x + 200, y: dDock.bounds.y + 200 });
+        SetCursorPos(longe.x, longe.y);
+        await esperar(1200);
+        check('dock flutuante: mouse longe fecha', !!k2 && !k2.aberto && !k2.win.isVisible());
+      }
+      const volta = screen.dipToScreenPoint(antesMouse);
+      SetCursorPos(volta.x, volta.y);
     }
 
     // menus

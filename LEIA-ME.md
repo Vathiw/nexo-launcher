@@ -25,6 +25,20 @@ Alternar ícones da área de trabalho, Recarregar lista de apps, Abrir configura
 Teclas: ↑/↓ navegar · Enter abrir · **Ctrl+Enter** (ou clique direito) fixa/desfixa no dock · Esc limpa/fecha.
 Digitar em qualquer lugar vai direto para a busca.
 
+## Atalhos e extras (v0.4)
+- **Tecla Win sozinha** abre o Nexo (igual ao Ctrl+Space). Win+E, Win+Shift+S, Win+D etc. continuam normais.
+  Com jogo/vídeo em tela cheia em foco, a Win funciona como sempre. Desligar: `"teclaWin": false`.
+- **Dois monitores**: Ctrl+Space / Win abrem a busca no monitor extra (`buscaMonitor`). Ela fecha sozinha
+  depois de 5 min sem uso (libera memória).
+- **Dock flutuante**: encoste o mouse na borda de baixo de qualquer monitor e o dock sobe por cima das janelas;
+  some quando o mouse sai. Desligar: `"dockFlutuante": false`.
+- **Modo jogo**: com jogo/vídeo em tela cheia em foco, o Nexo solta o Ctrl+Space (no Valorant é agachar+pular)
+  e não aparece por cima. Volta sozinho quando você sai da tela cheia.
+- **Busca**: janelas abertas (vai direto para ela) · `volume` (aumentar/diminuir/mudo) · `saída de áudio`
+  (troca fone/caixa) · `só a tela principal` / `estender telas` · `pastas recentes` (ou o nome da pasta).
+- **Stream Deck no celular**: botão "Buscar no PC" (abre a busca; usa `electron.exe <pasta> --buscar`).
+- **Modo shell**: se o Nexo congelar (sem sinal de vida por 45 s), o supervisor fecha e reabre.
+
 ## Editar o dock (barra de baixo)
 **Clique direito no dock** (ou ⚙ > Editar dock):
 - **×** tira o app · **arrastar** muda a ordem · **+** numa janela aberta fixa aquele app

@@ -38,6 +38,7 @@ const f = {
   AttachThreadInput: user32.func('bool __stdcall AttachThreadInput(uint32_t a, uint32_t b, bool attach)'),
   BringWindowToTop: user32.func('bool __stdcall BringWindowToTop(intptr_t hwnd)'),
   GetCurrentThreadId: k32.func('uint32_t __stdcall GetCurrentThreadId()'),
+  SetDisplayConfig: user32.func('long __stdcall SetDisplayConfig(uint32_t np, void *paths, uint32_t nm, void *modes, uint32_t flags)'),
   SendInput: user32.func('uint32_t __stdcall SendInput(uint32_t n, void *inputs, int size)'),
   GetShellWindow: user32.func('intptr_t __stdcall GetShellWindow()'),
   SetShellWindow: user32.func('bool __stdcall SetShellWindow(intptr_t hwnd)'),
@@ -133,9 +134,9 @@ function janelasDaBarra() {
 }
 
 // A área de trabalho do Nexo está coberta (por janela maximizada/tela cheia) no monitor dado?
-function coberta(meuHwnd, area) {
+function coberta(meuHwnd, area, fracao = 0.9) {
   let resp = false;
-  const alvo = (area.width * area.height) * 0.9;
+  const alvo = (area.width * area.height) * fracao;
   f.EnumWindows(h => {
     if (Number(h) === meuHwnd) return false; // daqui pra baixo, está atrás de nós
     if (!f.IsWindowVisible(h) || f.IsIconic(h) || oculta(h)) return true;
@@ -274,6 +275,33 @@ function areaVisivel(hwnd) {
 // Retorno > 32 = deu certo.
 const abrirShell = alvo => Number(f.ShellExecuteW(0, null, alvo, null, null, 1 /* SW_SHOWNORMAL */));
 
+// ---------- modo jogo ----------
+// Janela em foco (de outro programa) em tela cheia de verdade: sem barra de título, não maximizada,
+// cobrindo o monitor inteiro. Jogos em tela cheia/janela sem borda e vídeo em F11 entram; janela maximizada não.
+function telaCheiaEmFoco() {
+  const h = f.GetForegroundWindow();
+  if (!h || !f.IsWindowVisible(h) || f.IsIconic(h) || f.IsZoomed(h)) return null;
+  const pid = pidDe(h);
+  if (pid === MEU_PID) return null;
+  if (IGNORAR_CLASSES.has(classe(h))) return null;
+  const st = Number(f.GetWindowLongPtrW(h, GWL_STYLE)) >>> 0;
+  if ((st & 0x00C00000) === 0x00C00000) return null; // tem barra de título
+  const r = retangulo(h), m = monitorDe(h);
+  if (!r || !m) return null;
+  if (r.x <= m.x && r.y <= m.y && r.r >= m.x + m.width && r.b >= m.y + m.height) return { hwnd: Number(h), titulo: titulo(h), exe: path.basename(exeDe(pid) || '') };
+  return null;
+}
+
+// teclas de mídia/volume (VK_VOLUME_MUTE 0xAD, DOWN 0xAE, UP 0xAF): cada toque = 2%
+function teclaMidia(vk, vezes = 1) {
+  for (let i = 0; i < vezes; i++) { f.keybd_event(vk, 0, 0x1, 0); f.keybd_event(vk, 0, 0x1 | 0x2, 0); }
+}
+// telas: 'principal' = só uma tela (como Win+P > "Somente tela do PC"), 'estender' = as duas
+function topologiaTelas(tipo) {
+  const SDC_APPLY = 0x80, INTERNA = 0x1, ESTENDER = 0x4;
+  return f.SetDisplayConfig(0, null, 0, null, (tipo === 'principal' ? INTERNA : ESTENDER) | SDC_APPLY);
+}
+
 const virarShell =hwnd => f.SetShellWindow(hwnd);
 const temShell = () => Number(f.GetShellWindow()) !== 0;
 const explorerEhShell = () => !!f.FindWindowW('Shell_TrayWnd', null);
@@ -281,7 +309,7 @@ const explorerEhShell = () => !!f.FindWindowW('Shell_TrayWnd', null);
 module.exports = {
   pcBloqueado: () => /LockApp\.exe$/i.test(exeDe(pidDe(f.GetForegroundWindow())) || ''),
   janelasDaBarra, coberta, ativar, alternarJanela, fechar, minimizar, paraOFundo, forcarFundo,
-  cobrirMonitor, areaVisivel, abrirShell,
+  cobrirMonitor, areaVisivel, abrirShell, telaCheiaEmFoco, teclaMidia, topologiaTelas,
   esconderBarra, mostrarBarra, barraVisivel, temJanelaAbaixo, areaDeTrabalho, virarShell, temShell, explorerEhShell,
   foreground: () => Number(f.GetForegroundWindow()),
   nomeExe: exe => path.basename(exe || '').replace(/\.exe$/i, ''),

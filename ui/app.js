@@ -5,6 +5,8 @@ const lista = $('#lista');
 const B = window.NexoBusca;
 const DESK = new URLSearchParams(location.search).get('modo') === 'desktop';
 if (DESK) document.body.classList.add('desktop');
+const DOCK = new URLSearchParams(location.search).get('modo') === 'dock'; // dock flutuante (mouse na borda de baixo)
+if (DOCK) document.body.classList.add('dock-flutuante');
 
 let estado = { config: {}, apps: [], uso: {}, icones: '' };
 let resultados = [];
@@ -36,6 +38,8 @@ const SVG = {
   chuva: '<path d="M7 14h10a4 4 0 0 0 .5-8 6 6 0 0 0-11.5 1.5A3.3 3.3 0 0 0 7 14z"/><path d="M8 18l-1 3M12 18l-1 3M16 18l-1 3"/>',
   raio: '<path d="M7 14h10a4 4 0 0 0 .5-8 6 6 0 0 0-11.5 1.5A3.3 3.3 0 0 0 7 14z"/><path d="m12 14-2 4h4l-2 4"/>',
   neblina: '<path d="M4 9h16M3 13h18M5 17h14"/>',
+  som: '<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
+  tela: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
 };
 const svg = (nome, cls) => `<svg viewBox="0 0 24 24" class="${cls || ''}">${SVG[nome] || SVG.web}</svg>`;
 
@@ -134,7 +138,10 @@ $('#nota').addEventListener('keydown', e => { if (e.key === 'Escape') { e.preven
 // ---------- ícones ----------
 function iconeDe(item, tamanhoCls) {
   const box = el('div', 'ic');
-  if (item.icone && (item.tipo === 'app' || item.id)) {
+  if (item.tipo === 'janela') {
+    if (item.iconeUrl) { const img = el('img'); img.src = item.iconeUrl; img.alt = ''; box.appendChild(img); }
+    else { box.className = 'ic letra'; box.textContent = (item.nome || '?')[0].toUpperCase(); }
+  } else if (item.icone && (item.tipo === 'app' || item.id)) {
     const img = el('img');
     img.src = estado.icones + item.icone;
     img.alt = '';
@@ -189,7 +196,7 @@ function desenharDock() {
 // Liga janela aberta <-> app fixado pelo nome do executável (Discord.exe <-> "Discord")
 var fixadosDock = [];
 var janelas = []; // janelas abertas (preenchido pelo main); var para existir antes de qualquer desenho
-const APELIDOS = { explorer: 'explorador de arquivos', code: 'visual studio code', leagueclientux: 'league of legends', leagueclient: 'league of legends', riotclientux: 'riot client', notepad: 'bloco de notas', windowsterminal: 'terminal' };
+const APELIDOS = { explorer: 'explorador de arquivos', code: 'visual studio code', leagueclientux: 'league of legends', leagueclient: 'league of legends', riotclientux: 'riot client', steamwebhelper: 'steam', steam: 'steam', notepad: 'bloco de notas', windowsterminal: 'terminal' };
 const norm = t => (t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 function combina(app, j) {
   const exe = (j.app || '').toLowerCase();
@@ -224,14 +231,39 @@ function destacarNome(nome, consulta) {
   frag.append(nome.slice(i + c.length));
   return frag;
 }
-const ROTULO = { app: 'App', cmd: 'Comando', calc: 'Calculadora', web: 'Web', link: 'Abrir' };
+const ROTULO = { app: 'App', cmd: 'Comando', calc: 'Calculadora', web: 'Web', link: 'Abrir', janela: 'Janela' };
+// busca + janelas abertas (ir direto para elas) + saídas de áudio + pastas recentes
+function buscarTudo(texto) {
+  const res = B.buscar(texto, estado.apps, estado.uso, 8);
+  const qn = B.normalizar(texto);
+  if (editando || qn.length < 2) return res;
+  const fallback = res.filter(r => r.tipo === 'web' && r.pontos === 0);
+  const jans = [];
+  for (const j of janelas || []) {
+    const nomeApp = APELIDOS[(j.app || '').toLowerCase()] || j.app || '';
+    const p = Math.max(B.pontuar(qn, j.titulo), B.pontuar(qn, nomeApp));
+    if (p >= 300) jans.push({ tipo: 'janela', nome: j.titulo, sub: 'Janela aberta' + (nomeApp ? ' · ' + nomeApp : ''), hwnd: j.hwnd, iconeUrl: j.icone, pontos: p + 100 });
+  }
+  const extra = jans.sort((a, b) => b.pontos - a.pontos).slice(0, 3);
+  for (const a of estado.audios || []) {
+    const nome = 'Saída de áudio: ' + a.nome;
+    const p = B.pontuar(qn, nome, 'som audio saida fone headset caixa alto falante trocar');
+    if (p > 0) extra.push({ tipo: 'cmd', nome, sub: a.padrao ? 'Em uso agora' : 'Trocar para esta saída', icone: 'som', alvo: { tipo: 'acao', valor: 'audio:' + a.id }, pontos: p - 40 });
+  }
+  const pedeRecentes = B.pontuar(qn, 'Pastas recentes') > 0 || B.pontuar(qn, 'Acesso rapido') > 0;
+  for (const r of estado.recentes || []) {
+    const p = B.pontuar(qn, r.nome);
+    if (p > 0 || pedeRecentes) extra.push({ tipo: 'link', nome: r.nome, sub: (r.origem === 'rapido' ? 'Acesso rápido · ' : 'Pasta recente · ') + r.caminho, icone: 'pasta', alvo: { tipo: 'caminho', valor: r.caminho }, pontos: (p || 200) - 60 });
+  }
+  return res.filter(r => !fallback.includes(r)).concat(extra).sort((a, b) => b.pontos - a.pontos).slice(0, 8).concat(fallback);
+}
 function desenharResultados() {
   const texto = q.value;
   const temBusca = texto.trim().length > 0;
   $('#widgets').hidden = temBusca && !DESK;
   $('#resultados').hidden = !temBusca;
   if (!temBusca) { resultados = []; return; }
-  resultados = B.buscar(texto, estado.apps, estado.uso, 8);
+  resultados = buscarTudo(texto);
   sel = Math.min(sel, resultados.length - 1);
   lista.textContent = '';
   const fixados = new Set((estado.config.fixados || []).map(s => s.toLowerCase()));
@@ -246,7 +278,7 @@ function desenharResultados() {
     li.appendChild(txt);
     const tipo = el('span', 'tipo');
     if (r.tipo === 'app' && fixados.has(r.nome.toLowerCase())) tipo.appendChild(el('span', 'fixado', '● no dock'));
-    const verbo = editando ? (fixados.has((r.nome || '').toLowerCase()) ? 'tirar' : 'fixar') : (r.tipo === 'calc' ? 'copiar' : 'abrir');
+    const verbo = editando ? (fixados.has((r.nome || '').toLowerCase()) ? 'tirar' : 'fixar') : (r.tipo === 'calc' ? 'copiar' : r.tipo === 'janela' ? 'ir' : 'abrir');
     tipo.appendChild(document.createTextNode(i === sel && (!editando || r.tipo === 'app') ? '↵ ' + verbo : ROTULO[r.tipo]));
     li.appendChild(tipo);
     li.addEventListener('mousemove', () => { if (sel !== i) { sel = i; desenharResultados(); } });
@@ -260,6 +292,7 @@ function desenharResultados() {
 function executar(r) {
   if (!r) return;
   if (editando) { if (r.tipo === 'app') { alternarFixado(r.nome); q.select(); } return; }
+  if (r.tipo === 'janela') { window.nexo.enviar('janela', { acao: 'ativar', hwnd: r.hwnd }); return; }
   if (r.tipo === 'calc') {
     window.nexo.enviar('copiar', r.valor);
     const sub = lista.querySelector('li.sel .sub');
@@ -471,5 +504,16 @@ q.addEventListener('blur', () => { if (!editando) q.placeholder = PLACEHOLDER; }
 const PLACEHOLDER = q.placeholder;
 document.addEventListener('click', () => fecharMenus());
 window.nexo.on('apps', apps => { estado.apps = apps; desenharDock(); if (q.value) desenharResultados(); });
+window.nexo.on('audios', l => { estado.audios = l; if (q.value) desenharResultados(); });
+window.nexo.on('recentes', l => { estado.recentes = l; if (q.value) desenharResultados(); });
+window.nexo.on('fixados', l => { estado.config.fixados = l; desenharDock(); desenharJanelas(); if (q.value) desenharResultados(); });
+
+// ---------- dock flutuante (janela própria, aparece com o mouse na borda de baixo) ----------
+if (DOCK) {
+  const medir = () => { const r = $('#painel').getBoundingClientRect(); window.nexo.enviar('dock-tamanho', { w: r.width, h: r.height }); };
+  new ResizeObserver(medir).observe($('#painel'));
+  window.nexo.on('dock-abrir', () => { medir(); requestAnimationFrame(() => document.body.classList.add('dock-aberto')); });
+  window.nexo.on('dock-fechar', () => { document.body.classList.remove('dock-aberto'); if (editando) sairEdicao(true); });
+}
 
 window.nexo.estado().then(s => { aplicarEstado(s); tickRelogio(); });

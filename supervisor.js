@@ -2,6 +2,7 @@
 // - abre os apps de inicialização (o Explorer é quem fazia isso)
 // - abre o Nexo e o reabre se ele cair
 // - se cair 3x em 2 min, ou se você pedir "Voltar ao Windows": tira o Nexo do login e abre o Explorer
+// - se o Nexo CONGELAR (parar de mandar o sinal de vida "vivo" a cada 5 s), ele é fechado e reaberto
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -37,6 +38,25 @@ function inicializacao() {
   p.on('exit', c => log(`inicialização (código ${c}):\n${out.trim()}`));
 }
 
+// vigia de travamento (tempos menores com NEXO_TESTE_VIGIA=1, só para o autoteste)
+const TESTE_VIGIA = process.env.NEXO_TESTE_VIGIA === '1';
+const CARENCIA = TESTE_VIGIA ? 8000 : 60000;   // tempo para o Nexo abrir antes de cobrar o sinal
+const LIMITE = TESTE_VIGIA ? 12000 : 45000;    // sem sinal por esse tempo = travado
+let atual = null;
+let ultimoTick = Date.now();
+setInterval(() => {
+  const agora = Date.now();
+  // PC dormiu/hibernou: o relógio pulou; não conta como travamento
+  if (agora - ultimoTick > 20000 && atual) atual.sinal = agora;
+  ultimoTick = agora;
+  if (!atual || atual.matando) return;
+  if (agora - atual.t0 > CARENCIA && agora - atual.sinal > LIMITE) {
+    atual.matando = true;
+    log(`Nexo travado (sem sinal há ${Math.round((agora - atual.sinal) / 1000)}s): fechando para reabrir`);
+    try { execFileSync('taskkill.exe', ['/pid', String(atual.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }); } catch (e) { log('taskkill falhou: ' + e.message); }
+  }
+}, 5000);
+
 const quedas = [];
 function abrirNexo() {
   try { fs.unlinkSync(ARQ_VOLTAR); } catch {}
@@ -44,10 +64,14 @@ function abrirNexo() {
   // tira a variável de vez: vazia ela ainda conta como "definida" e o Electron abriria como Node, sem janela
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  const n = spawn(ELECTRON, [BASE, '--shell-filho'], { stdio: 'ignore', env });
+  const n = spawn(ELECTRON, [BASE, '--shell-filho'], { stdio: ['ignore', 'pipe', 'ignore'], env });
   log(`Nexo aberto (pid ${n.pid})`);
+  const estado = { pid: n.pid, t0, sinal: t0, matando: false };
+  atual = estado;
+  n.stdout.on('data', () => { estado.sinal = Date.now(); });
   n.on('error', e => { log('erro ao abrir o Nexo: ' + e.message); desistir(); });
   n.on('exit', code => {
+    if (atual === estado) atual = null;
     if (fs.existsSync(ARQ_VOLTAR)) {
       try { fs.unlinkSync(ARQ_VOLTAR); } catch {}
       log('Voltar ao Windows pedido pelo usuário');
