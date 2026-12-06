@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>Nexo</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="fundo"></div>
+  <div id="painel">
+    <header id="topo">
+      <div id="hora">--:--</div>
+      <div id="data">
+        <span id="dia-semana"></span>
+        <span id="dia"></span>
+      </div>
+    </header>
+
+    <label id="busca">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Buscar apps, contas, sites, comandos…">
+      <kbd id="atalho">Ctrl Space</kbd>
+    </label>
+
+    <main id="conteudo">
+      <section id="widgets">
+        <article class="card" id="w-sistema">
+          <h2>Sistema</h2>
+          <div class="medidor" data-k="cpu"><span class="rotulo">CPU</span><div class="trilho"><i></i></div><span class="valor">–</span></div>
+          <div class="medidor" data-k="ram"><span class="rotulo">RAM</span><div class="trilho"><i></i></div><span class="valor">–</span></div>
+          <div class="medidor" data-k="gpu"><span class="rotulo">GPU</span><div class="trilho"><i></i></div><span class="valor">–</span></div>
+          <div class="medidor" data-k="disco"><span class="rotulo">C:</span><div class="trilho"><i></i></div><span class="valor">–</span></div>
+          <p class="rodape" id="ram-detalhe"></p>
+        </article>
+
+        <article class="card" id="w-midia">
+          <h2>Tocando agora</h2>
+          <div class="midia-corpo">
+            <div id="capa"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l11-2v12"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></div>
+            <div class="midia-info">
+              <strong id="m-titulo">Nada tocando</strong>
+              <span id="m-artista">Dê play no Spotify, YouTube…</span>
+            </div>
+          </div>
+          <div id="m-progresso"><span id="m-pos">0:00</span><div class="trilho"><i></i></div><span id="m-dur">0:00</span></div>
+          <div class="controles">
+            <button data-cmd="anterior" title="Anterior"><svg viewBox="0 0 24 24"><path d="M6 5v14M18 5 9 12l9 7z"/></svg></button>
+            <button data-cmd="play" id="m-play" title="Tocar/pausar"><svg viewBox="0 0 24 24"><path d="M7 5v14l12-7z"/></svg></button>
+            <button data-cmd="proxima" title="Próxima"><svg viewBox="0 0 24 24"><path d="M18 5v14M6 5l9 7-9 7z"/></svg></button>
+          </div>
+        </article>
+
+        <article class="card" id="w-clima">
+          <h2 id="c-cidade">Clima</h2>
+          <div class="clima-corpo">
+            <div id="c-icone"></div>
+            <div>
+              <div id="c-temp">–°</div>
+              <div id="c-desc">carregando…</div>
+            </div>
+          </div>
+          <p class="rodape" id="c-extra"></p>
+        </article>
+
+        <article class="card" id="w-nota">
+          <h2>Nota rápida</h2>
+          <textarea id="nota" spellcheck="false" placeholder="Anote algo… (salva sozinho)"></textarea>
+        </article>
+      </section>
+
+      <section id="resultados" hidden>
+        <ul id="lista"></ul>
+        <p class="dica"><kbd>↑</kbd><kbd>↓</kbd> navegar · <kbd>Enter</kbd> abrir · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> fixar no dock · <kbd>Esc</kbd> fechar</p>
+      </section>
+    </main>
+
+    <footer id="dock">
+      <div id="fixos"></div>
+      <div id="abertas" hidden></div>
+    </footer>
+
+    <nav id="acoes" hidden>
+      <span id="aviso-shell" hidden>Modo shell · <kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Shift</kbd><kbd>W</kbd> volta ao Windows</span>
+      <button id="b-barra" title="Mostrar/esconder a barra do Windows"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 16h18M7 18h2"/></svg></button>
+      <div class="menu-pai">
+        <button id="b-energia" title="Energia"><svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg></button>
+        <div class="menu" id="m-energia" hidden>
+          <button data-acao="bloquear">Bloquear</button>
+          <button data-acao="suspender" data-confirmar>Suspender</button>
+          <button data-acao="sair-conta" data-confirmar>Sair da conta</button>
+          <button data-acao="reiniciar" data-confirmar>Reiniciar</button>
+          <button data-acao="desligar" data-confirmar>Desligar</button>
+        </div>
+      </div>
+      <div class="menu-pai">
+        <button id="b-nexo" title="Nexo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+        <div class="menu" id="m-nexo" hidden>
+          <button data-acao="gerenciador">Gerenciador de Tarefas</button>
+          <button data-acao="config">Editar configuração</button>
+          <hr>
+          <button data-acao="shell-ligar" id="i-shell-ligar" data-confirmar>Usar Nexo no lugar do Windows (próximo login)</button>
+          <button data-acao="shell-desligar" id="i-shell-desligar">Voltar ao Explorer no próximo login</button>
+          <button data-acao="voltar-windows" id="i-voltar" data-confirmar hidden>Voltar ao Windows agora</button>
+          <hr>
+          <button data-acao="modo-popup" data-confirmar>Mudar para modo popup</button>
+          <button data-acao="sair" id="i-sair" data-confirmar>Fechar o Nexo</button>
+        </div>
+      </div>
+    </nav>
+  </div>
+
+  <script src="busca.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

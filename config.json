@@ -1,0 +1,20 @@
+{
+  "atalho": "Control+Space",
+  "cor": "#ff7a45",
+  "cidade": {
+    "nome": "Lavras",
+    "lat": -21.2453,
+    "lon": -44.9997
+  },
+  "fixados": [
+    "Explorador de Arquivos",
+    "Brave",
+    "Discord",
+    "Steam",
+    "Visual Studio Code",
+    "League of Legends",
+    "Bloco de notas"
+  ],
+  "esconderAoPerderFoco": true,
+  "aceleracaoGpu": false
+}

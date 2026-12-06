@@ -1,0 +1,9 @@
+node_modules/
+dados/
+testes/shots/
+testes/icones-teste/
+testes/apps-teste.json
+testes/capa-teste.jpg
+testes/relatorio.json
+testes/selftest-*.txt
+testes/relatorio-desktop.json

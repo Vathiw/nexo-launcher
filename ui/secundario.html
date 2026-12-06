@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>Nexo</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<!-- Monitores extras: papel de parede, relógio e as janelas abertas neste monitor -->
+<body class="desktop secundario">
+  <div id="fundo"></div>
+  <div id="painel">
+    <header id="topo">
+      <div id="hora">--:--</div>
+      <div id="data"><span id="dia-semana"></span><span id="dia"></span></div>
+    </header>
+    <footer id="dock">
+      <div id="abertas" hidden></div>
+      <span class="vazio" id="sem-janelas">Nenhuma janela neste monitor · <kbd>Ctrl</kbd>+<kbd>Space</kbd> busca no principal</span>
+    </footer>
+  </div>
+  <script src="secundario.js"></script>
+</body>
+</html>

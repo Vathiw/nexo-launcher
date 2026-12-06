@@ -1,0 +1,18 @@
+{
+  "name": "nexo-launcher",
+  "version": "0.1.0",
+  "description": "Launcher com widgets e busca (Ctrl+Space)",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "selftest": "electron . --selftest",
+    "test": "node testes/busca.test.js"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1"
+  },
+  "dependencies": {
+    "koffi": "^2.16.4"
+  }
+}

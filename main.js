@@ -1,0 +1,623 @@
+// Nexo — launcher com widgets.
+// Modos: "popup" (janela que abre com Ctrl+Space) e "desktop" (vira a área de trabalho, com dock/barra própria).
+// Shell: o Windows abre o Nexo no lugar do Explorer (ver supervisor.js e LEIA-ME).
+const { app, BrowserWindow, globalShortcut, ipcMain, screen, shell, clipboard, Tray, Menu, nativeImage } = require('electron');
+const { spawn, execFile } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const BASE = __dirname;
+const DADOS = path.join(BASE, 'dados');
+const ICONES = path.join(DADOS, 'icones');
+const ARQ_CONFIG = path.join(BASE, 'config.json');
+const ARQ_APPS = path.join(DADOS, 'apps.json');
+const ARQ_USO = path.join(DADOS, 'uso.json');
+const ARQ_NOTA = path.join(DADOS, 'nota.txt');
+const ARQ_CAPA = path.join(DADOS, 'capa.img');
+const ARQ_FUNDO = path.join(DADOS, 'fundo-windows.jpg');
+const ARQ_LOG = path.join(DADOS, 'nexo.log');
+const ARQ_VOLTAR = path.join(DADOS, 'voltar-ao-windows.flag');
+const SELFTEST = process.argv.includes('--selftest');
+const ENTRADA_SHELL = process.argv.includes('--shell');        // chamado pelo Windows no login
+const MODO_SHELL = process.argv.includes('--shell-filho');     // chamado pelo supervisor
+const REG_WINLOGON = 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon';
+
+fs.mkdirSync(ICONES, { recursive: true });
+
+// Login com o Nexo como shell: deixa um supervisor (Node puro, ~25 MB) cuidando do Nexo e sai.
+if (ENTRADA_SHELL) {
+  const sup = spawn(process.execPath, [path.join(BASE, 'supervisor.js')], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, detached: true, stdio: 'ignore', windowsHide: true,
+  });
+  sup.unref();
+  process.exit(0);
+}
+
+// ---------- log ----------
+function log(...a) {
+  const linha = `[${new Date().toLocaleString('pt-BR')}] ${a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')}\n`;
+  try {
+    if (fs.existsSync(ARQ_LOG) && fs.statSync(ARQ_LOG).size > 512 * 1024) fs.renameSync(ARQ_LOG, ARQ_LOG + '.old');
+    fs.appendFileSync(ARQ_LOG, linha);
+  } catch {}
+  if (SELFTEST) process.stdout.write(linha);
+}
+
+// ---------- config ----------
+const PADRAO = {
+  modo: 'desktop',            // 'desktop' = área de trabalho | 'popup' = só a janela do Ctrl+Space
+  barraWindows: 'esconder',   // no modo desktop: 'esconder' a barra de tarefas do Windows ou 'manter'
+  fundo: '',                  // imagem de fundo; vazio = papel de parede atual do Windows
+  atalho: 'Control+Space',
+  cor: '#ff7a45',
+  cidade: { nome: 'Lavras', lat: -21.2453, lon: -44.9997 },
+  fixados: ['Explorador de Arquivos', 'Brave', 'Discord', 'Steam', 'Visual Studio Code', 'League of Legends', 'Bloco de notas'],
+  esconderAoPerderFoco: true,
+  aceleracaoGpu: false,
+};
+function lerJson(arq, padrao) {
+  try { return JSON.parse(fs.readFileSync(arq, 'utf8').replace(/^\uFEFF/, '')); } catch { return padrao; }
+}
+function salvarJson(arq, obj) { fs.writeFileSync(arq, JSON.stringify(obj, null, 2)); }
+let config = { ...PADRAO, ...lerJson(ARQ_CONFIG, {}) };
+if (!fs.existsSync(ARQ_CONFIG)) salvarJson(ARQ_CONFIG, config);
+const DESKTOP = MODO_SHELL || config.modo === 'desktop';
+const w32 = DESKTOP ? require('./win32.js') : null;
+
+if (!config.aceleracaoGpu) {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('in-process-gpu'); // sem GPU, o compositor roda no processo principal (um processo a menos)
+}
+app.commandLine.appendSwitch('renderer-process-limit', '1');
+// No popup a janela some quando não está em uso; no desktop deixamos o Chromium detectar quando está coberta (para de desenhar)
+app.commandLine.appendSwitch('disable-features', DESKTOP ? 'SpareRendererForSitePerProcess' : 'SpareRendererForSitePerProcess,CalculateNativeWinOcclusion');
+
+if (!SELFTEST && !app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+
+let win = null;
+let hwnd = 0;
+let tray = null;
+let apps = lerJson(ARQ_APPS, []);
+let uso = lerJson(ARQ_USO, {});
+let mostradoEm = 0;
+let visivel = false;     // popup: janela aberta | desktop: área de trabalho visível (não coberta)
+let elevado = false;     // desktop: trazida para frente com Ctrl+Space
+let anterior = 0;        // desktop: janela que estava em foco antes do Ctrl+Space
+
+// ---------- apps (Menu Iniciar) ----------
+let indexando = null;
+function indexarApps() {
+  if (indexando) return indexando;
+  const t0 = Date.now();
+  indexando = new Promise(resolve => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(BASE, 'helpers', 'apps.ps1'), '-Out', ARQ_APPS, '-IconDir', ICONES], { windowsHide: true });
+    let err = '';
+    ps.stderr.on('data', d => { err += d; });
+    ps.on('exit', code => {
+      indexando = null;
+      const novos = lerJson(ARQ_APPS, null);
+      if (code === 0 && Array.isArray(novos)) {
+        apps = novos;
+        log(`apps indexados: ${apps.length} em ${Date.now() - t0}ms`);
+        enviar('apps', apps);
+      } else log('erro ao indexar apps', code, err.slice(0, 500));
+      resolve(apps);
+    });
+  });
+  return indexando;
+}
+
+// ---------- sensores (mídia + GPU) num PowerShell que só vive enquanto é útil ----------
+let sensores = null;
+let matarSensores = null;
+function garantirSensores() {
+  clearTimeout(matarSensores);
+  if (sensores) { sensores.stdin.write('retomar\n'); return; }
+  const t0 = Date.now();
+  sensores = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+    path.join(BASE, 'helpers', 'sensores.ps1'), '-Capa', ARQ_CAPA], { windowsHide: true });
+  let buf = '';
+  sensores.stdout.on('data', d => {
+    buf += d.toString('utf8');
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!l) continue;
+      let ev; try { ev = JSON.parse(l); } catch { continue; }
+      if (ev.tipo === 'pronto') log(`sensores prontos em ${Date.now() - t0}ms (gpu: ${ev.gpu})`);
+      else if (ev.tipo === 'midia') { ultimaMidia = ev; enviar('midia', { ...ev, capaUrl: ev.capa ? urlArquivo(ARQ_CAPA) + '?' + ev.capa : null }); }
+      else if (ev.tipo === 'gpu') { ultimaGpu = ev.valor; enviar('gpu', ev.valor); }
+    }
+  });
+  sensores.stderr.on('data', d => log('sensores stderr:', d.toString().slice(0, 300)));
+  sensores.on('exit', c => { log('sensores encerrados', c); sensores = null; });
+}
+function pausarSensores() {
+  if (!sensores) return;
+  sensores.stdin.write('pausar\n');
+  clearTimeout(matarSensores);
+  matarSensores = setTimeout(() => { if (sensores && !visivel) { sensores.stdin.write('sair\n'); } }, 5 * 60 * 1000);
+}
+let ultimaMidia = null, ultimaGpu = null;
+
+// ---------- sistema (CPU, RAM, disco) ----------
+let cpuAnterior = os.cpus();
+function lerSistema() {
+  const agora = os.cpus();
+  let ocioso = 0, total = 0;
+  agora.forEach((c, i) => {
+    const a = cpuAnterior[i].times, b = c.times;
+    const t = (b.user - a.user) + (b.nice - a.nice) + (b.sys - a.sys) + (b.idle - a.idle) + (b.irq - a.irq);
+    total += t; ocioso += b.idle - a.idle;
+  });
+  cpuAnterior = agora;
+  const ramTotal = os.totalmem(), ramLivre = os.freemem();
+  let disco = null;
+  try { const s = fs.statfsSync('C:\\'); disco = { total: s.blocks * s.bsize, livre: s.bavail * s.bsize }; } catch {}
+  return {
+    cpu: total ? Math.round(100 * (1 - ocioso / total)) : 0,
+    ram: { usada: ramTotal - ramLivre, total: ramTotal },
+    disco,
+    uptime: os.uptime(),
+  };
+}
+let timerSistema = null;
+function iniciarSistema() {
+  clearInterval(timerSistema);
+  cpuAnterior = os.cpus();
+  setTimeout(() => enviar('sistema', lerSistema()), 400);
+  timerSistema = setInterval(() => enviar('sistema', lerSistema()), 2000);
+}
+
+// ---------- clima (Open-Meteo, sem chave) ----------
+let clima = null, climaEm = 0;
+async function atualizarClima(forcar) {
+  if (!forcar && clima && Date.now() - climaEm < 15 * 60 * 1000) { enviar('clima', clima); return clima; }
+  const c = config.cidade || PADRAO.cidade;
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${c.lat}&longitude=${c.lon}` +
+    '&current=temperature_2m,apparent_temperature,weather_code,is_day,relative_humidity_2m' +
+    '&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=1';
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    const j = await r.json();
+    clima = {
+      cidade: c.nome,
+      temp: Math.round(j.current.temperature_2m),
+      sensacao: Math.round(j.current.apparent_temperature),
+      codigo: j.current.weather_code,
+      dia: j.current.is_day === 1,
+      umidade: j.current.relative_humidity_2m,
+      max: Math.round(j.daily.temperature_2m_max[0]),
+      min: Math.round(j.daily.temperature_2m_min[0]),
+      chuva: j.daily.precipitation_probability_max ? j.daily.precipitation_probability_max[0] : null,
+    };
+    climaEm = Date.now();
+    enviar('clima', clima);
+  } catch (e) { log('clima falhou:', e.message); }
+  return clima;
+}
+
+// ---------- abrir coisas ----------
+function destacado(cmd, args) {
+  const p = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: false });
+  p.on('error', e => log('falha ao abrir', cmd, args, e.message));
+  p.unref();
+}
+function abrir(alvo) {
+  if (!alvo) return;
+  const v = alvo.valor;
+  switch (alvo.tipo) {
+    // ShellExecute direto (funciona também sem o Explorer como shell)
+    case 'app': shell.openExternal('shell:AppsFolder\\' + v).catch(e => { log('openExternal falhou, usando explorer', e.message); destacado('explorer.exe', ['shell:AppsFolder\\' + v]); }); break;
+    case 'url':
+      if (/^shell:/i.test(v)) shell.openExternal(v).catch(() => destacado('explorer.exe', [v]));
+      else shell.openExternal(v);
+      break;
+    case 'exe': destacado(v, []); break;
+    case 'pasta': shell.openPath(app.getPath(v)); break;
+    case 'caminho': shell.openPath(v.replace(/%(\w+)%/g, (_, n) => process.env[n] || '')); break;
+    case 'acao': acao(v); return;
+  }
+  log('abriu', alvo.tipo, v);
+}
+const reg = (...args) => new Promise(res => execFile('reg.exe', args, { windowsHide: true }, (e, out) => res(e ? null : out)));
+const linhaShell = () => `"${process.execPath}" "${BASE}" --shell`;
+async function shellNoLogin() {
+  const out = await reg('query', REG_WINLOGON, '/v', 'Shell');
+  return !!out && out.includes('--shell');
+}
+async function definirShell(ligar) {
+  if (ligar) await reg('add', REG_WINLOGON, '/v', 'Shell', '/t', 'REG_SZ', '/d', linhaShell(), '/f');
+  else await reg('delete', REG_WINLOGON, '/v', 'Shell', '/f');
+  const ok = (await shellNoLogin()) === ligar;
+  log(`shell no login ${ligar ? 'ligado' : 'desligado'}: ${ok ? 'ok' : 'FALHOU'}`);
+  return ok;
+}
+function mudarModo(modo) {
+  config.modo = modo;
+  salvarJson(ARQ_CONFIG, config);
+  if (modo === 'desktop') app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: [BASE] });
+  log('mudando para o modo', modo);
+  app.relaunch({ args: [BASE] });
+  app.quit();
+}
+async function acao(nome) {
+  switch (nome) {
+    case 'bloquear': destacado('rundll32.exe', ['user32.dll,LockWorkStation']); break;
+    case 'suspender': destacado('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0']); break;
+    case 'reiniciar': destacado('shutdown.exe', ['/r', '/t', '0']); break;
+    case 'desligar': destacado('shutdown.exe', ['/s', '/t', '0']); break;
+    case 'sair-conta': destacado('shutdown.exe', ['/l']); break;
+    case 'gerenciador': destacado('taskmgr.exe', []); break;
+    case 'icones': spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(BASE, 'helpers', 'icones.ps1')], { windowsHide: true }); break;
+    case 'reindexar': indexarApps(); break;
+    case 'config': shell.openPath(ARQ_CONFIG); break;
+    case 'modo-desktop': mudarModo('desktop'); break;
+    case 'modo-popup': mudarModo('popup'); break;
+    case 'barra': alternarBarraWindows(); break;
+    case 'shell-ligar': await definirShell(true); enviarModo(); break;
+    case 'shell-desligar': await definirShell(false); enviarModo(); break;
+    case 'voltar-windows': await voltarAoWindows(); break;
+    case 'sair':
+      if (MODO_SHELL) await voltarAoWindows(); else app.quit();
+      break;
+  }
+}
+// Sai do modo shell agora: tira o Nexo do login, e o supervisor abre o Explorer quando o Nexo fechar.
+async function voltarAoWindows() {
+  await definirShell(false);
+  if (MODO_SHELL) {
+    fs.writeFileSync(ARQ_VOLTAR, String(Date.now()));
+    app.quit();
+  } else if (!w32.explorerEhShell()) destacado('explorer.exe', []);
+}
+
+// ---------- janela ----------
+const urlArquivo = p => 'file:///' + p.replace(/\\/g, '/');
+function enviar(canal, dados) { if (win && !win.isDestroyed()) win.webContents.send(canal, dados); }
+
+function estadoUi() {
+  return {
+    config, apps, uso, nota: lerNota(), icones: urlArquivo(ICONES) + '/',
+    modo: { desktop: DESKTOP, shell: MODO_SHELL, barraOculta: barraOculta(), fundo: urlFundo() },
+  };
+}
+async function enviarModo() {
+  enviar('modo', { desktop: DESKTOP, shell: MODO_SHELL, barraOculta: barraOculta(), shellNoLogin: await shellNoLogin(), fundo: urlFundo() });
+  enviarSecundarias('modo', { fundo: urlFundo(), cor: config.cor });
+}
+
+function criarJanela() {
+  if (DESKTOP) return criarDesktop();
+  win = new BrowserWindow({
+    width: 880, height: 660, show: false, frame: false, transparent: true, resizable: false,
+    skipTaskbar: true, alwaysOnTop: true, hasShadow: false, fullscreenable: false, maximizable: false,
+    backgroundColor: '#00000000', title: 'Nexo',
+    webPreferences: { preload: path.join(BASE, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false },
+  });
+  win.setAlwaysOnTop(true, 'pop-up-menu');
+  win.loadFile(path.join(BASE, 'ui', 'index.html'));
+  win.on('blur', () => {
+    if (!SELFTEST && config.esconderAoPerderFoco && Date.now() - mostradoEm > 250) esconder();
+  });
+  win.on('close', e => { if (!app.sair) { e.preventDefault(); esconder(); } });
+}
+
+// ---------- modo área de trabalho ----------
+function urlFundo() {
+  if (config.fundo && fs.existsSync(config.fundo)) return urlArquivo(config.fundo);
+  return fs.existsSync(ARQ_FUNDO) ? urlArquivo(ARQ_FUNDO) + '?' + fs.statSync(ARQ_FUNDO).mtimeMs : '';
+}
+function copiarPapelDeParede() { // a imagem que o Windows está mostrando agora
+  const cand = [path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Themes', 'TranscodedWallpaper')];
+  for (const c of cand) {
+    try {
+      if (fs.existsSync(c) && (!fs.existsSync(ARQ_FUNDO) || fs.statSync(c).mtimeMs > fs.statSync(ARQ_FUNDO).mtimeMs)) fs.copyFileSync(c, ARQ_FUNDO);
+      return;
+    } catch (e) { log('papel de parede:', e.message); }
+  }
+}
+
+function criarDesktop() {
+  copiarPapelDeParede();
+  const d = screen.getPrimaryDisplay().bounds;
+  win = new BrowserWindow({
+    x: d.x, y: d.y, width: d.width, height: d.height, show: false, frame: false, transparent: false,
+    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    skipTaskbar: true, hasShadow: false, backgroundColor: '#0d0e13', title: 'Nexo',
+    webPreferences: { preload: path.join(BASE, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, backgroundThrottling: true },
+  });
+  hwnd = Number(win.getNativeWindowHandle().readBigInt64LE(0));
+  // Mantém a janela sempre no fundo (como a área de trabalho), a não ser quando chamada com Ctrl+Space
+  win.loadFile(path.join(BASE, 'ui', 'index.html'), { query: { modo: 'desktop' } });
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    win.setBounds(screen.getPrimaryDisplay().bounds);
+    w32.paraOFundo(hwnd);
+    // só depois de mostrada e posicionada: segura a janela no fundo (como a área de trabalho),
+    // a não ser quando chamada com Ctrl+Space. Ligado antes disso, atrapalhava a criação (x=8, invisível).
+    win.hookWindowMessage(0x0046 /* WM_WINDOWPOSCHANGING */, (_w, l) => { if (!elevado) { try { w32.forcarFundo(l); } catch (e) { log('forcarFundo', e.message); } } });
+    log('desktop pronto', win.getBounds(), 'visível', win.isVisible());
+    if (MODO_SHELL) log('SetShellWindow:', w32.virarShell(hwnd));
+    mostrar(true);
+  });
+  win.on('minimize', () => setTimeout(() => win.restore(), 50)); // Win+D e afins
+  win.on('hide', () => setTimeout(() => { if (!app.sair) win.showInactive(); }, 50));
+  win.on('blur', () => { if (elevado && Date.now() - mostradoEm > 250) abaixar(false); });
+  win.on('close', e => { if (!app.sair) e.preventDefault(); });
+  screen.on('display-metrics-changed', () => { const b = screen.getPrimaryDisplay().bounds; win.setBounds(b); if (barraOcultaPorNos) w32.esconderBarra(screen.getPrimaryDisplay()); sincronizarMonitores(); });
+  screen.on('display-added', () => setTimeout(sincronizarMonitores, 500));
+  screen.on('display-removed', () => setTimeout(sincronizarMonitores, 500));
+  win.webContents.once('did-finish-load', sincronizarMonitores);
+
+  // vigia: coberta por janelas? (pausa sensores) / janelas abertas para o dock / barra do Windows reapareceu?
+  setInterval(vigiar, 1000);
+}
+
+// ---------- monitores extras ----------
+// Cada monitor além do principal ganha uma janela leve (papel de parede + relógio + janelas daquele monitor).
+// Sem isso, no modo shell (sem Explorer) os outros monitores ficariam pretos.
+const secundarias = new Map(); // display.id -> { win, hwnd, display, coberta }
+function criarSecundaria(d) {
+  const w = new BrowserWindow({
+    x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height, show: false, frame: false,
+    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    skipTaskbar: true, hasShadow: false, backgroundColor: '#0d0e13', title: 'Nexo',
+    webPreferences: { preload: path.join(BASE, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, backgroundThrottling: true },
+  });
+  const s = { win: w, hwnd: Number(w.getNativeWindowHandle().readBigInt64LE(0)), display: d, coberta: false, pronta: false };
+  secundarias.set(d.id, s);
+  w.loadFile(path.join(BASE, 'ui', 'secundario.html'));
+  w.once('ready-to-show', () => {
+    w.showInactive();
+    w.setBounds(s.display.bounds);
+    w32.paraOFundo(s.hwnd);
+    // sempre no fundo (a secundária nunca é "elevada")
+    w.hookWindowMessage(0x0046 /* WM_WINDOWPOSCHANGING */, (_w, l) => { try { w32.forcarFundo(l); } catch (e) { log('forcarFundo 2', e.message); } });
+    s.pronta = true;
+    w.webContents.send('modo', { fundo: urlFundo(), cor: config.cor });
+    atualizarJanelas(true);
+    log('monitor extra pronto', w.getBounds());
+  });
+  w.on('minimize', () => setTimeout(() => { if (!w.isDestroyed()) w.restore(); }, 50));
+  w.on('hide', () => setTimeout(() => { if (!app.sair && !w.isDestroyed()) w.showInactive(); }, 50));
+  w.on('close', e => { if (!app.sair && !s.removendo) e.preventDefault(); });
+}
+function sincronizarMonitores() {
+  if (!DESKTOP || !win || win.isDestroyed()) return;
+  const prim = screen.getPrimaryDisplay();
+  const extras = screen.getAllDisplays().filter(d => d.id !== prim.id);
+  for (const [id, s] of secundarias) {
+    const d = extras.find(x => x.id === id);
+    if (!d) { s.removendo = true; if (!s.win.isDestroyed()) s.win.destroy(); secundarias.delete(id); log('monitor saiu', id); }
+    else if (JSON.stringify(d.bounds) !== JSON.stringify(s.display.bounds)) { s.display = d; s.win.setBounds(d.bounds); }
+  }
+  for (const d of extras) if (!secundarias.has(d.id)) criarSecundaria(d);
+}
+function enviarSecundarias(canal, dados) {
+  for (const s of secundarias.values()) if (s.pronta && !s.win.isDestroyed()) s.win.webContents.send(canal, typeof dados === 'function' ? dados(s) : dados);
+}
+// em qual monitor (display.id do Electron) a janela está
+function displayDaJanela(j) {
+  if (!j.monitor) return screen.getPrimaryDisplay().id;
+  try { return screen.getDisplayMatching(screen.screenToDipRect(null, j.monitor)).id; } catch { return screen.getPrimaryDisplay().id; }
+}
+
+let ultimaLista = '';
+const iconesExe = new Map();
+async function iconeExe(exe) {
+  if (!exe) return '';
+  if (iconesExe.has(exe)) return iconesExe.get(exe);
+  let url = '';
+  try { url = (await app.getFileIcon(exe, { size: 'large' })).toDataURL(); } catch {}
+  iconesExe.set(exe, url);
+  return url;
+}
+async function atualizarJanelas(forcar) {
+  const lista = w32.janelasDaBarra();
+  const fg = w32.foreground();
+  const chave = JSON.stringify(lista) + fg;
+  if (!forcar && chave === ultimaLista) return;
+  ultimaLista = chave;
+  // ordem estável (por hwnd de chegada), não por z-order, para o dock não ficar pulando
+  ordemJanelas = ordemJanelas.filter(h => lista.some(j => j.hwnd === h));
+  for (const j of lista) if (!ordemJanelas.includes(j.hwnd)) ordemJanelas.push(j.hwnd);
+  const ordenada = ordemJanelas.map(h => lista.find(j => j.hwnd === h));
+  for (const j of ordenada) { j.icone = await iconeExe(j.exe); j.ativa = j.hwnd === fg; j.app = w32.nomeExe(j.exe); j.tela = displayDaJanela(j); }
+  enviar('janelas', ordenada); // o principal mostra todas (como a barra do Windows)
+  enviarSecundarias('janelas', s => ordenada.filter(j => j.tela === s.display.id));
+}
+let ordemJanelas = [];
+
+let ticks = 0;
+function vigiar() {
+  if (!win || win.isDestroyed()) return;
+  ticks++;
+  const d = screen.getPrimaryDisplay().bounds;
+  const coberta = !elevado && w32.coberta(hwnd, d);
+  if (coberta && visivel) { visivel = false; clearInterval(timerSistema); pausarSensores(); enviar('escondido'); log('desktop coberto'); }
+  else if (!coberta && !visivel) { visivel = true; iniciarSistema(); garantirSensores(); atualizarClima(); enviar('descoberto'); }
+  for (const s of secundarias.values()) {
+    if (!s.pronta || s.win.isDestroyed()) continue;
+    const cob = w32.coberta(s.hwnd, s.display.bounds);
+    if (cob !== s.coberta) { s.coberta = cob; s.win.webContents.send(cob ? 'escondido' : 'descoberto'); }
+  }
+  if (visivel || ticks % 3 === 0) atualizarJanelas();
+  if (barraOcultaPorNos && ticks % 3 === 0 && w32.barraVisivel()) w32.esconderBarra(screen.getPrimaryDisplay());
+}
+
+// barra de tarefas do Windows
+let barraOcultaPorNos = false;
+const barraOculta = () => DESKTOP && (MODO_SHELL || barraOcultaPorNos);
+function aplicarBarraWindows() {
+  if (!DESKTOP || MODO_SHELL || SELFTEST) return;
+  if (config.barraWindows === 'esconder') barraOcultaPorNos = w32.esconderBarra(screen.getPrimaryDisplay());
+  else if (barraOcultaPorNos) { w32.mostrarBarra(); barraOcultaPorNos = false; }
+}
+function alternarBarraWindows() {
+  if (MODO_SHELL) return;
+  config.barraWindows = config.barraWindows === 'esconder' ? 'manter' : 'esconder';
+  salvarJson(ARQ_CONFIG, config);
+  aplicarBarraWindows();
+  enviarModo();
+}
+function restaurarTudo() {
+  if (barraOcultaPorNos) { try { w32.mostrarBarra(); } catch {} barraOcultaPorNos = false; }
+}
+
+function elevar() {
+  anterior = w32.foreground();
+  elevado = true;
+  mostradoEm = Date.now();
+  win.show(); win.moveTop(); win.focus();
+  w32.ativar(hwnd);
+  if (!visivel) { visivel = true; iniciarSistema(); garantirSensores(); atualizarClima(); }
+  enviar('foco');
+  atualizarJanelas(true);
+}
+function abaixar(devolverFoco) {
+  if (!elevado) return;
+  elevado = false;
+  w32.paraOFundo(hwnd);
+  if (devolverFoco && anterior && anterior !== hwnd) w32.ativar(anterior);
+  enviar('desfoco');
+}
+
+// ---------- popup ----------
+function posicionar() {
+  const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const [w, h] = win.getSize();
+  const wa = d.workArea;
+  win.setPosition(Math.round(wa.x + (wa.width - w) / 2), Math.round(wa.y + (wa.height - h) / 2.3));
+}
+
+function mostrar(semFoco) {
+  if (!win) return;
+  log('mostrar');
+  if (!DESKTOP) posicionar();
+  mostradoEm = Date.now();
+  visivel = true;
+  if (!DESKTOP) { if (semFoco) win.showInactive(); else { win.show(); win.focus(); } }
+  enviar('mostrar', estadoUi());
+  if (ultimaMidia) enviar('midia', { ...ultimaMidia, capaUrl: ultimaMidia.capa ? urlArquivo(ARQ_CAPA) + '?' + ultimaMidia.capa : null });
+  if (ultimaGpu !== null) enviar('gpu', ultimaGpu);
+  iniciarSistema();
+  garantirSensores();
+  atualizarClima();
+  if (DESKTOP) { enviarModo(); atualizarJanelas(true); }
+}
+function esconder() {
+  if (DESKTOP) return abaixar(true);
+  if (!win || !visivel) return;
+  log('esconder');
+  visivel = false;
+  win.hide();
+  enviar('escondido');
+  clearInterval(timerSistema);
+  pausarSensores();
+}
+const alternar = () => {
+  if (DESKTOP) return elevado ? abaixar(true) : elevar();
+  return visivel ? esconder() : mostrar();
+};
+
+function lerNota() { try { return fs.readFileSync(ARQ_NOTA, 'utf8'); } catch { return ''; } }
+
+// ---------- IPC ----------
+ipcMain.handle('estado', () => estadoUi());
+ipcMain.on('abrir', (_, item) => {
+  if (!item || !item.alvo) return;
+  const chave = item.tipo === 'cmd' ? 'cmd:' + item.nome : item.id;
+  if (chave && item.alvo.tipo !== 'acao') { uso[chave] = (uso[chave] || 0) + 1; salvarJson(ARQ_USO, uso); }
+  if (item.alvo.tipo !== 'acao') { if (DESKTOP) abaixar(false); else esconder(); }
+  else if (!DESKTOP && item.alvo.valor !== 'sair') esconder();
+  abrir(item.alvo);
+});
+ipcMain.on('copiar', (_, texto) => { clipboard.writeText(String(texto)); });
+ipcMain.on('esconder', () => esconder());
+ipcMain.on('midia', (_, cmd) => { if (sensores && ['play', 'proxima', 'anterior'].includes(cmd)) sensores.stdin.write(cmd + '\n'); });
+ipcMain.on('nota', (_, texto) => { try { fs.writeFileSync(ARQ_NOTA, String(texto).slice(0, 20000)); } catch {} });
+const ACOES_UI = ['bloquear', 'suspender', 'reiniciar', 'desligar', 'sair-conta', 'gerenciador', 'modo-desktop', 'modo-popup', 'barra', 'shell-ligar', 'shell-desligar', 'voltar-windows', 'sair', 'config'];
+ipcMain.on('acao', (_, nome) => { if (ACOES_UI.includes(nome)) { log('ação', nome); acao(nome); } });
+ipcMain.on('janela', (_, p) => {
+  if (!DESKTOP || !p || typeof p.hwnd !== 'number') return;
+  if (elevado) { elevado = false; w32.paraOFundo(hwnd); enviar('desfoco'); }
+  if (p.acao === 'alternar') w32.alternarJanela(p.hwnd);
+  else if (p.acao === 'fechar') w32.fechar(p.hwnd);
+  setTimeout(() => atualizarJanelas(true), 150);
+});
+ipcMain.handle('fixar', (_, nome) => {
+  const f = new Set(config.fixados || []);
+  f.has(nome) ? f.delete(nome) : f.add(nome);
+  config.fixados = [...f];
+  salvarJson(ARQ_CONFIG, config);
+  return config.fixados;
+});
+
+// ---------- bandeja ----------
+function criarBandeja() {
+  const img = nativeImage.createFromPath(path.join(BASE, 'ui', 'icone.png')).resize({ width: 16, height: 16 });
+  tray = new Tray(img);
+  tray.setToolTip(`Nexo — ${config.atalho.replace('Control', 'Ctrl')}`);
+  const login = () => app.getLoginItemSettings({ path: process.execPath, args: [BASE] }).openAtLogin;
+  const montar = () => tray.setContextMenu(Menu.buildFromTemplate([
+    { label: DESKTOP ? 'Buscar (trazer para frente)' : 'Abrir Nexo', click: () => (DESKTOP ? elevar() : mostrar()) },
+    { label: 'Recarregar lista de apps', click: () => indexarApps() },
+    { label: 'Editar configuração', click: () => shell.openPath(ARQ_CONFIG) },
+    { type: 'separator' },
+    { label: 'Modo área de trabalho', type: 'radio', checked: DESKTOP, click: () => { if (!DESKTOP) mudarModo('desktop'); } },
+    { label: 'Modo popup (Ctrl+Space)', type: 'radio', checked: !DESKTOP, click: () => { if (DESKTOP) mudarModo('popup'); } },
+    { label: 'Iniciar com o Windows', type: 'checkbox', checked: login(), click: m => {
+      app.setLoginItemSettings({ openAtLogin: m.checked, path: process.execPath, args: [BASE] }); montar();
+    } },
+    { type: 'separator' },
+    { label: 'Sair', click: () => app.quit() },
+  ]));
+  montar();
+  tray.on('click', () => alternar());
+}
+
+// ---------- atalhos ----------
+function registrarAtalho() {
+  const tentativas = [config.atalho, 'Control+Alt+Space'];
+  for (const a of tentativas) {
+    try {
+      if (globalShortcut.register(a, alternar)) { log('atalho registrado:', a); return a; }
+      log('atalho ocupado:', a);
+    } catch (e) { log('atalho inválido:', a, e.message); }
+  }
+  return null;
+}
+
+app.on('second-instance', () => alternar());
+app.on('before-quit', () => { app.sair = true; restaurarTudo(); if (sensores) sensores.stdin.write('sair\n'); });
+app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('window-all-closed', e => e.preventDefault());
+process.on('exit', restaurarTudo);
+process.on('uncaughtException', e => { log('ERRO não tratado:', e.stack || e.message); });
+
+app.whenReady().then(async () => {
+  log(`Nexo iniciado (electron ${process.versions.electron}, modo ${MODO_SHELL ? 'shell' : DESKTOP ? 'desktop' : 'popup'}, gpu ${config.aceleracaoGpu ? 'on' : 'off'})`);
+  criarJanela();
+  // modo área de trabalho = tela principal: abre sozinho no login (no modo shell quem abre é o Winlogon)
+  if (DESKTOP && !MODO_SHELL && !SELFTEST) {
+    app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: [BASE] });
+  }
+  const atalho = registrarAtalho();
+  if (MODO_SHELL) {
+    // emergência: Ctrl+Alt+Shift+W volta para o Windows normal
+    globalShortcut.register('Control+Alt+Shift+W', () => voltarAoWindows());
+  }
+  if (!SELFTEST) {
+    aplicarBarraWindows();
+    try { criarBandeja(); } catch (e) { log('sem bandeja:', e.message); }
+    setTimeout(indexarApps, apps.length ? 15000 : 0);
+    setInterval(indexarApps, 6 * 3600 * 1000);
+  } else {
+    require(DESKTOP ? './testes/selftest-desktop.js' : './testes/selftest.js')({ app, win, BASE, indexarApps, mostrar, esconder, atualizarClima, globalShortcut, atalho, log, abrir,
+      DESKTOP, elevar, abaixar, w32, hwnd: () => hwnd, atualizarJanelas, secundarias,
+      estado: () => ({ apps, ultimaMidia, ultimaGpu, clima, elevado, visivel }) });
+  }
+});
