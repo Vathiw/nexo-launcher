@@ -54,6 +54,13 @@ if (VIA_LOGIN && fs.existsSync(ARQ_PAUSA)) {
   try { t = Number(fs.readFileSync(ARQ_PAUSA, 'utf8')) || 0; fs.unlinkSync(ARQ_PAUSA); } catch {}
   if (Date.now() - t < 10 * 60 * 1000) { log('início automático ignorado: acabou de voltar ao Windows pela emergência'); process.exit(0); }
 }
+// No modo shell quem abre o Nexo é o Winlogon (via supervisor). A tarefa de login roda mesmo assim:
+// se abrisse outro Nexo, o do supervisor não pegaria a vaga e ele acharia que o Nexo caiu.
+if (VIA_LOGIN) {
+  let shellAtual = '';
+  try { shellAtual = require('child_process').execFileSync('reg.exe', ['query', REG_WINLOGON, '/v', 'Shell'], { windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch {}
+  if (/NexoLauncher/i.test(shellAtual)) { log('início automático ignorado: o Nexo já é o shell (o supervisor abre)'); process.exit(0); }
+}
 
 // ---------- config ----------
 const PADRAO = {
@@ -68,6 +75,7 @@ const PADRAO = {
   aceleracaoGpu: false,
   teclaWin: true,             // tecla Win sozinha abre o Nexo (Win+algo continua normal; em tela cheia a Win funciona como sempre)
   dockFlutuante: true,        // modo desktop: mouse na borda de baixo do monitor mostra o dock por cima das janelas
+  iniciarComWindows: true,    // abre no login (tarefa agendada "Nexo Launcher"; ver inicio.js)
   buscaMonitor: 'secundario', // modo desktop c/ 2+ monitores: onde o Ctrl+Space abre a busca: 'secundario' | 'mouse' | 'principal'
 };
 function lerJson(arq, padrao) {
@@ -264,8 +272,7 @@ async function definirShell(ligar) {
 function mudarModo(modo) {
   config.modo = modo;
   salvarJson(ARQ_CONFIG, config);
-  if (modo === 'desktop') app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ARGS_LOGIN });
-  log('mudando para o modo', modo);
+  log('mudando para o modo', modo); // o início automático é conferido ao reabrir (definirInicio)
   app.relaunch({ args: [BASE] });
   app.quit();
 }
@@ -485,11 +492,11 @@ function copiarPapelDeParede() { // a imagem que o Windows está mostrando agora
 }
 
 // tela cheia de verdade (sem moldura, cantos retos, sem borda) no monitor dado
-function cobrir(w, h, bounds) {
+function cobrir(w, h, bounds, quieto) {
   const fis = screen.dipToScreenRect(null, bounds);
   let vis = null;
   try { vis = w32.cobrirMonitor(h, fis); } catch (e) { log('cobrirMonitor', e.message); w.setBounds(bounds); }
-  if (vis && (vis.x !== fis.x || vis.y !== fis.y || vis.width !== fis.width || vis.height !== fis.height)) log('AVISO tela não ficou exata', fis, vis);
+  if (!quieto && vis && (vis.x !== fis.x || vis.y !== fis.y || vis.width !== fis.width || vis.height !== fis.height)) log('AVISO tela não ficou exata', fis, vis);
   return vis;
 }
 
@@ -517,7 +524,7 @@ function criarDesktop() {
     mostrar(true);
   });
   win.on('minimize', () => setTimeout(() => win.restore(), 50)); // Win+D e afins
-  win.on('hide', () => setTimeout(() => { if (!app.sair) win.showInactive(); }, 50));
+  win.on('hide', () => { log('tela principal escondida (evento hide)'); setTimeout(() => { if (!app.sair) win.showInactive(); }, 50); });
   win.on('blur', () => { if (elevado && Date.now() - mostradoEm > 250) abaixar(false); });
   win.on('close', e => { if (!app.sair) e.preventDefault(); });
   screen.on('display-metrics-changed', () => { const b = screen.getPrimaryDisplay().bounds; cobrir(win, hwnd, b); if (barraOcultaPorNos) w32.esconderBarra(screen.getPrimaryDisplay()); sincronizarMonitores(); });
@@ -718,9 +725,25 @@ let ordemJanelas = [];
 
 let ticks = 0;
 let modoJogo = null; // { titulo, exe } do jogo/vídeo em tela cheia em foco
+// Rede de segurança: a tela do Nexo nunca pode sumir. Se ficar escondida ou deformada
+// (já aconteceu: escondida com 0 x 32761 px), volta para o lugar e registra como estava.
+function conferirTela(w, h, bounds, nome, noFundo) {
+  if (!w || w.isDestroyed() || !h) return;
+  const e = w32.estadoJanela(h), m = screen.dipToScreenRect(null, bounds);
+  const ok = e.vis && !e.min && e.r && e.r.x === m.x && e.r.y === m.y && e.r.r === m.x + m.width && e.r.b === m.y + m.height;
+  if (ok) { w.__consertando = 0; return; }
+  if ((w.__consertando = (w.__consertando || 0) + 1) <= 3) log(`AVISO ${nome} sumiu/deformou: consertando`, JSON.stringify(e), 'elevado', elevado);
+  w32.mostrarSemFoco(h);
+  cobrir(w, h, bounds, w.__consertando > 3);
+  if (noFundo) w32.paraOFundo(h);
+}
 function vigiar() {
   if (!win || win.isDestroyed()) return;
   ticks++;
+  if (!SELFTEST) {
+    conferirTela(win, hwnd, screen.getPrimaryDisplay().bounds, 'tela principal', !elevado);
+    for (const s of secundarias.values()) if (s.pronta) conferirTela(s.win, s.hwnd, s.display.bounds, 'tela ' + s.display.bounds.x, true);
+  }
   // modo jogo: tela cheia de outro programa em foco => solta o Ctrl+Space (no Valorant é agachar+pular)
   // e o Nexo não aparece por cima (dock flutuante e busca ficam quietos)
   const jogo = w32.telaCheiaEmFoco();
@@ -847,7 +870,7 @@ ipcMain.on('abrir', (e, item) => {
   abrir(item.alvo);
 });
 ipcMain.on('copiar', (_, texto) => { clipboard.writeText(String(texto)); });
-ipcMain.on('esconder', e => { const k = doDock(e); if (k) fecharDock(k); else if (daBusca2(e)) esconderBusca2(); else esconder(); });
+ipcMain.on('esconder', e => { log('esconder pedido por', doDock(e) ? 'dock flutuante' : daBusca2(e) ? 'busca2' : 'tela principal', 'elevado', elevado); const k = doDock(e); if (k) fecharDock(k); else if (daBusca2(e)) esconderBusca2(); else esconder(); });
 ipcMain.on('dock-tamanho', (e, t) => { const k = doDock(e); if (k && t && t.w > 0 && t.h > 0) { k.tam = { w: Math.ceil(t.w), h: Math.ceil(t.h) }; posicionarDock(k); } });
 ipcMain.on('midia', (_, cmd) => { if (sensores && ['play', 'proxima', 'anterior'].includes(cmd)) sensores.stdin.write(cmd + '\n'); });
 ipcMain.on('nota', (_, texto) => { try { fs.writeFileSync(ARQ_NOTA, String(texto).slice(0, 20000)); } catch {} });
@@ -885,7 +908,7 @@ function criarBandeja() {
   const img = nativeImage.createFromPath(path.join(BASE, 'ui', 'icone.png')).resize({ width: 16, height: 16 });
   tray = new Tray(img);
   tray.setToolTip(`Nexo — ${config.atalho.replace('Control', 'Ctrl')}`);
-  const login = () => app.getLoginItemSettings({ path: process.execPath, args: ARGS_LOGIN }).openAtLogin;
+  const login = () => config.iniciarComWindows !== false;
   const montar = () => tray.setContextMenu(Menu.buildFromTemplate([
     { label: DESKTOP ? 'Buscar (trazer para frente)' : 'Abrir Nexo', click: () => (DESKTOP ? elevar() : mostrar()) },
     { label: 'Recarregar lista de apps', click: () => indexarApps() },
@@ -894,7 +917,8 @@ function criarBandeja() {
     { label: 'Modo área de trabalho', type: 'radio', checked: DESKTOP, click: () => { if (!DESKTOP) mudarModo('desktop'); } },
     { label: 'Modo popup (Ctrl+Space)', type: 'radio', checked: !DESKTOP, click: () => { if (DESKTOP) mudarModo('popup'); } },
     { label: 'Iniciar com o Windows', type: 'checkbox', checked: login(), click: m => {
-      app.setLoginItemSettings({ openAtLogin: m.checked, path: process.execPath, args: ARGS_LOGIN }); montar();
+      config.iniciarComWindows = m.checked; salvarJson(ARQ_CONFIG, config);
+      definirInicio(m.checked).then(montar);
     } },
     { type: 'separator' },
     { label: 'Sair', click: () => app.quit() },
@@ -916,20 +940,42 @@ function registrarAtalho() {
 }
 
 let atalhoAtual = null;
-app.on('second-instance', (_e, argv) => (argv.includes('--buscar') ? abrirBusca() : alternar()));
+app.on('second-instance', (_e, argv) => {
+  if (argv.includes('--login')) return; // tarefa de login com o Nexo já aberto: não faz nada
+  return argv.includes('--buscar') ? abrirBusca() : alternar();
+});
+
+// ---------- início automático ----------
+// Tarefa agendada "ao fazer logon" (inicio.js): abre logo no login. A chave Run do Windows atrasava ~25 s.
+// Se a tarefa falhar, usa o item de login comum. Nunca os dois (abriria duas vezes).
+const inicio = require('./inicio.js');
+async function definirInicio(ligar) {
+  const item = on => app.setLoginItemSettings({ openAtLogin: on, path: process.execPath, args: ARGS_LOGIN });
+  if (!ligar) { await inicio.desligar(); item(false); log('início automático: desligado'); return; }
+  const e = await inicio.estado();
+  if (!(e.existe && e.ligada && e.exe === process.execPath && e.args === inicio.linhaArgs(ARGS_LOGIN))) {
+    const r = await inicio.ligar(process.execPath, ARGS_LOGIN, BASE);
+    if (!r.ok) { log('início automático: tarefa agendada falhou, usando o item de login:', (r.erro || '').slice(0, 300)); item(true); return; }
+    log('início automático: tarefa agendada criada/atualizada');
+  }
+  item(false);
+}
 app.on('before-quit', () => { app.sair = true; pararTeclaWin(); restaurarTudo(); if (sensores) sensores.stdin.write('sair\n'); });
 app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', e => e.preventDefault());
 process.on('exit', restaurarTudo);
 process.on('uncaughtException', e => { log('ERRO não tratado:', e.stack || e.message); });
+app.on('render-process-gone', (_e, wc, d) => log('AVISO tela interna caiu:', wc.getTitle(), d.reason, d.exitCode));
+app.on('child-process-gone', (_e, d) => log('AVISO processo interno caiu:', d.type, d.reason, d.exitCode));
+// lentidão: o processo principal ficou preso (sem responder) por mais de 0,3 s?
+{ let ult = Date.now(); setInterval(() => { const atraso = Date.now() - ult - 500; ult = Date.now(); if (atraso > 300) log(`AVISO Nexo ficou preso ${atraso} ms`); }, 500); }
 
 app.whenReady().then(async () => {
   log(`Nexo iniciado (electron ${process.versions.electron}, modo ${MODO_SHELL ? 'shell' : DESKTOP ? 'desktop' : 'popup'}, gpu ${config.aceleracaoGpu ? 'on' : 'off'})`);
   criarJanela();
   // modo área de trabalho = tela principal: abre sozinho no login (no modo shell quem abre é o Winlogon)
-  if (DESKTOP && !MODO_SHELL && !SELFTEST) {
-    app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ARGS_LOGIN });
-  }
+  // (confere 20 s depois, para não disputar CPU com o próprio login)
+  if (DESKTOP && !MODO_SHELL && !SELFTEST) setTimeout(() => definirInicio(config.iniciarComWindows !== false), 20000);
   const atalho = atalhoAtual = registrarAtalho();
   if (MODO_SHELL) {
     // emergência: Ctrl+Alt+Shift+W volta para o Windows normal

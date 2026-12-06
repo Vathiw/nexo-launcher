@@ -91,6 +91,10 @@ module.exports = async function selftest(ctx) {
       const depois = JSON.stringify(JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8')).fixados);
       const saiu = await js(`!document.body.classList.contains('editando-dock')`);
       check('dock: "Pronto" sai da edição (ordem original de volta)', saiu && depois === antes, { saiu });
+      // bug de 06/12: o "Pronto" escondia a tela principal (0 x 32761 px) — o gancho de z-order gravava lixo
+      await esperar(500);
+      const ej = w32.estadoJanela(hwnd()), m = screen.dipToScreenRect(null, screen.getPrimaryDisplay().bounds);
+      check('dock: depois do "Pronto" a tela continua visível e inteira', ej.vis && ej.r && ej.r.r - ej.r.x === m.width && ej.r.b - ej.r.y === m.height, ej);
     }
 
     {

@@ -74,7 +74,9 @@ Mudou o config? Clique direito no ícone da bandeja > Sair e abra de novo.
 
 ## Modo área de trabalho e modo shell (v0.2)
 - **Área de trabalho** (padrão): o Nexo fica no lugar do papel de parede, atrás das janelas, e esconde a barra do Windows.
-  Abre sozinho no login. Cada monitor extra ganha relógio + as janelas abertas nele.
+  Abre sozinho no login pela tarefa agendada **Nexo Launcher** (Agendador de Tarefas; o Nexo cria/confere sozinho,
+  sem precisar de administrador). Ela abre logo no login; a chave Run do Windows atrasava ~25 s. Desligar: bandeja >
+  "Iniciar com o Windows" (`iniciarComWindows` no config.json). No modo shell a tarefa não abre um 2º Nexo. Cada monitor extra ganha relógio + as janelas abertas nele.
 - **Shell**: o Nexo substitui o Explorer (sem barra, Iniciar e bandeja do Windows). Para testar: `Testar modo shell.cmd`
   (sai da conta). Um supervisor reabre o Nexo se ele cair; 3 quedas em 2 min = volta ao Windows sozinho.
 - **Saídas de emergência**: `Ctrl+Alt+Shift+W` · menu ⚙ > Voltar ao Windows ·

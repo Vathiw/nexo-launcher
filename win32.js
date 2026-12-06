@@ -53,6 +53,14 @@ const f = {
   CopiarPara: k32.func('RtlMoveMemory', 'void', ['intptr_t', 'void *', 'size_t']),
   CopiarDe: k32.func('RtlMoveMemory', 'void', ['void *', 'intptr_t', 'size_t']),
 };
+// Conta as chamadas koffi em andamento. Se o Windows manda WM_WINDOWPOSCHANGING para o Nexo DURANTE uma
+// chamada nossa (ex.: SetWindowPos do paraOFundo), uma 2ª chamada koffi dentro do gancho reaproveita a pilha
+// da 1ª e o WINDOWPOS lido vem com lixo (flags com SWP_HIDEWINDOW, altura 32761). Gravar isso de volta
+// escondia a tela principal no "Pronto" do dock (06/12). Ver forcarFundo.
+let emChamada = 0;
+for (const [nome, fn] of Object.entries(f)) {
+  f[nome] = function (...a) { emChamada++; try { return fn(...a); } finally { emChamada--; } };
+}
 
 const GWL_EXSTYLE = -20, GW_OWNER = 4;
 const WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000, WS_EX_NOACTIVATE = 0x08000000;
@@ -188,6 +196,8 @@ const paraOFundo = hwnd => f.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOM
 
 // Dentro do WM_WINDOWPOSCHANGING: força a janela a ficar no fundo (lParam aponta para WINDOWPOS)
 function forcarFundo(lParamBuf) {
+  // dentro de uma chamada nossa: não dá para ler o WINDOWPOS com segurança (e quem chamou já escolheu o z-order)
+  if (emChamada) return;
   const end = lParamBuf.readBigInt64LE(0);
   if (!end) return;
   const wp = Buffer.alloc(40);
@@ -309,7 +319,9 @@ const explorerEhShell = () => !!f.FindWindowW('Shell_TrayWnd', null);
 module.exports = {
   pcBloqueado: () => /LockApp\.exe$/i.test(exeDe(pidDe(f.GetForegroundWindow())) || ''),
   janelasDaBarra, coberta, ativar, alternarJanela, fechar, minimizar, paraOFundo, forcarFundo,
-  cobrirMonitor, areaVisivel, abrirShell, telaCheiaEmFoco, teclaMidia, topologiaTelas,
+  cobrirMonitor, areaVisivel, abrirShell,
+  estadoJanela: h => ({ vis: !!f.IsWindowVisible(h), min: !!f.IsIconic(h), r: retangulo(h) }),
+  mostrarSemFoco: h => f.ShowWindow(h, 4 /* SW_SHOWNOACTIVATE */), telaCheiaEmFoco, teclaMidia, topologiaTelas,
   esconderBarra, mostrarBarra, barraVisivel, temJanelaAbaixo, areaDeTrabalho, virarShell, temShell, explorerEhShell,
   foreground: () => Number(f.GetForegroundWindow()),
   nomeExe: exe => path.basename(exe || '').replace(/\.exe$/i, ''),
