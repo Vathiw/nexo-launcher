@@ -38,6 +38,8 @@ Digitar em qualquer lugar vai direto para a busca.
 - `cidade`: `{ nome, lat, lon }` do clima
 - `fixados`: nomes dos apps do dock
 - `esconderAoPerderFoco`, `aceleracaoGpu` (desligada = menos memória)
+- `buscaMonitor` (modo área de trabalho com 2+ monitores): onde o Ctrl+Space abre a busca —
+  `secundario` (padrão: no monitor extra), `mouse` (no monitor onde está o mouse) ou `principal` (traz a tela principal)
 
 Mudou o config? Clique direito no ícone da bandeja > Sair e abra de novo.
 

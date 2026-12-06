@@ -4,7 +4,7 @@ const path = require('path');
 const { screen } = require('electron');
 
 module.exports = async function selftest(ctx) {
-  const { app, win, BASE, indexarApps, log, estado, elevar, abaixar, w32, hwnd, atalho, globalShortcut, secundarias, abrir } = ctx;
+  const { app, win, BASE, indexarApps, log, estado, elevar, abaixar, w32, hwnd, atalho, globalShortcut, secundarias, abrir, alternar, busca2, hwndBusca2, monitorDaBusca } = ctx;
   const SHOTS = path.join(BASE, 'testes', 'shots');
   fs.mkdirSync(SHOTS, { recursive: true });
   const esperar = ms => new Promise(r => setTimeout(r, ms));
@@ -150,6 +150,28 @@ module.exports = async function selftest(ctx) {
     await esperar(500);
     check('Esc volta para o fundo', !estado().elevado && !w32.temJanelaAbaixo(hwnd()), w32.temJanelaAbaixo(hwnd()));
     check('foco devolvido à janela anterior', w32.pcBloqueado() || !antes || antes === hwnd() || w32.foreground() === antes, { antes, agora: w32.foreground() });
+
+    // Ctrl+Space com 2+ monitores: busca abre no monitor extra
+    const dBusca = monitorDaBusca();
+    if (dBusca) {
+      await alternar();
+      await esperar(700);
+      const b2 = busca2(), r = b2.getBounds(), wa = dBusca.workArea;
+      const dentro = r.x >= wa.x && r.x + r.width <= wa.x + wa.width && r.y >= wa.y && r.y + r.height <= wa.y + wa.height;
+      const fg = w32.foreground();
+      check('Ctrl+Space (2 monitores): busca abre no monitor extra', b2.isVisible() && dentro && (w32.pcBloqueado() || fg === hwndBusca2()), { r, wa, fg, meu: hwndBusca2() });
+      const t = await b2.webContents.executeJavaScript(`(async () => {
+        const q = document.querySelector('#q'); q.value = 'bloco'; q.dispatchEvent(new Event('input'));
+        await new Promise(r => setTimeout(r, 200));
+        return { foco: document.activeElement === q, itens: document.querySelectorAll('#lista li').length, acoes: document.querySelector('#acoes').hidden };
+      })()`, true);
+      check('busca do monitor extra: digita e acha apps', t.itens > 0 && t.acoes, t);
+      const img = await b2.webContents.capturePage();
+      fs.writeFileSync(path.join(SHOTS, 'd0-busca-monitor-extra.png'), img.toPNG());
+      await alternar();
+      await esperar(300);
+      check('Ctrl+Space de novo fecha a busca do monitor extra', !b2.isVisible());
+    }
 
     // menus
     elevar(); await esperar(300);

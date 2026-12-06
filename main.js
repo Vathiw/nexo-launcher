@@ -66,6 +66,7 @@ const PADRAO = {
   fixados: ['Explorador de Arquivos', 'Brave', 'Discord', 'Steam', 'Visual Studio Code', 'League of Legends', 'Bloco de notas'],
   esconderAoPerderFoco: true,
   aceleracaoGpu: false,
+  buscaMonitor: 'secundario', // modo desktop c/ 2+ monitores: onde o Ctrl+Space abre a busca: 'secundario' | 'mouse' | 'principal'
 };
 function lerJson(arq, padrao) {
   try { return JSON.parse(fs.readFileSync(arq, 'utf8').replace(/^\uFEFF/, '')); } catch { return padrao; }
@@ -300,14 +301,70 @@ async function voltarAoWindows() {
 
 // ---------- janela ----------
 const urlArquivo = p => 'file:///' + p.replace(/\\/g, '/');
-function enviar(canal, dados) { if (win && !win.isDestroyed()) win.webContents.send(canal, dados); }
+const CANAIS_BUSCA2 = ['apps', 'sistema', 'gpu', 'midia', 'clima', 'janelas'];
+function enviar(canal, dados) {
+  if (win && !win.isDestroyed()) win.webContents.send(canal, dados);
+  if (busca2 && !busca2.isDestroyed() && CANAIS_BUSCA2.includes(canal)) busca2.webContents.send(canal, dados);
+}
 
-function estadoUi() {
+function estadoUi(paraBusca2) {
   return {
     config, apps, uso, nota: lerNota(), icones: urlArquivo(ICONES) + '/',
-    modo: { desktop: DESKTOP, shell: MODO_SHELL, barraOculta: barraOculta(), fundo: urlFundo() },
+    modo: paraBusca2 ? { desktop: false } : { desktop: DESKTOP, shell: MODO_SHELL, barraOculta: barraOculta(), fundo: urlFundo() },
   };
 }
+
+// ---------- busca no monitor extra ----------
+// Modo desktop com 2+ monitores: o Ctrl+Space abre uma janela de busca (igual à do modo popup)
+// no monitor extra, em vez de trazer a tela principal para frente.
+let busca2 = null, hwndBusca2 = 0, busca2Em = 0;
+function monitorDaBusca() {
+  if (!DESKTOP || config.buscaMonitor === 'principal') return null;
+  const prim = screen.getPrimaryDisplay();
+  const extras = screen.getAllDisplays().filter(d => d.id !== prim.id);
+  if (!extras.length) return null;
+  if (config.buscaMonitor === 'mouse') {
+    const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    return d.id === prim.id ? null : d;
+  }
+  return extras.sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y)[0];
+}
+function criarBusca2() {
+  busca2 = new BrowserWindow({
+    width: 880, height: 660, show: false, frame: false, transparent: true, resizable: false,
+    skipTaskbar: true, alwaysOnTop: true, hasShadow: false, fullscreenable: false, maximizable: false, minimizable: false,
+    backgroundColor: '#00000000', title: 'Nexo — busca',
+    webPreferences: { preload: path.join(BASE, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false },
+  });
+  hwndBusca2 = Number(busca2.getNativeWindowHandle().readBigInt64LE(0));
+  busca2.setAlwaysOnTop(true, 'pop-up-menu');
+  busca2.loadFile(path.join(BASE, 'ui', 'index.html'));
+  busca2.on('blur', () => { if (!SELFTEST && Date.now() - busca2Em > 250) esconderBusca2(); });
+  busca2.on('close', e => { if (!app.sair) { e.preventDefault(); esconderBusca2(); } });
+  return new Promise(r => busca2.webContents.once('did-finish-load', r));
+}
+const busca2Visivel = () => !!busca2 && !busca2.isDestroyed() && busca2.isVisible();
+async function mostrarBusca2(d) {
+  if (!busca2 || busca2.isDestroyed()) await criarBusca2();
+  const [w, h] = busca2.getSize(), wa = d.workArea;
+  busca2.setPosition(Math.round(wa.x + (wa.width - w) / 2), Math.round(wa.y + (wa.height - h) / 2.3));
+  busca2Em = Date.now();
+  busca2.webContents.send('mostrar', estadoUi(true));
+  if (ultimaMidia) busca2.webContents.send('midia', { ...ultimaMidia, capaUrl: ultimaMidia.capa ? urlArquivo(ARQ_CAPA) + '?' + ultimaMidia.capa : null });
+  if (ultimaGpu !== null) busca2.webContents.send('gpu', ultimaGpu);
+  if (clima) busca2.webContents.send('clima', clima);
+  busca2.show(); busca2.focus();
+  w32.ativar(hwndBusca2);
+  iniciarSistema(); garantirSensores(); atualizarClima();
+  log('busca no monitor', d.bounds.x + ',' + d.bounds.y);
+}
+function esconderBusca2() {
+  if (!busca2Visivel()) return;
+  busca2.hide();
+  busca2.webContents.send('escondido');
+  if (!visivel) { clearInterval(timerSistema); pausarSensores(); } // a tela principal está coberta: nada mais usa os sensores
+}
+const daBusca2 = e => !!busca2 && !busca2.isDestroyed() && e.sender === busca2.webContents;
 async function enviarModo() {
   enviar('modo', { desktop: DESKTOP, shell: MODO_SHELL, barraOculta: barraOculta(), shellNoLogin: await shellNoLogin(), fundo: urlFundo() });
   enviarSecundarias('modo', { fundo: urlFundo(), cor: config.cor });
@@ -552,30 +609,37 @@ function esconder() {
   pausarSensores();
 }
 const alternar = () => {
-  if (DESKTOP) return elevado ? abaixar(true) : elevar();
+  if (DESKTOP) {
+    if (busca2Visivel()) return esconderBusca2();
+    const d = elevado ? null : monitorDaBusca();
+    if (d) return mostrarBusca2(d);
+    return elevado ? abaixar(true) : elevar();
+  }
   return visivel ? esconder() : mostrar();
 };
 
 function lerNota() { try { return fs.readFileSync(ARQ_NOTA, 'utf8'); } catch { return ''; } }
 
 // ---------- IPC ----------
-ipcMain.handle('estado', () => estadoUi());
-ipcMain.on('abrir', (_, item) => {
+ipcMain.handle('estado', e => estadoUi(daBusca2(e)));
+ipcMain.on('abrir', (e, item) => {
   if (!item || !item.alvo) return;
   const chave = item.tipo === 'cmd' ? 'cmd:' + item.nome : item.id;
   if (chave && item.alvo.tipo !== 'acao') { uso[chave] = (uso[chave] || 0) + 1; salvarJson(ARQ_USO, uso); }
-  if (item.alvo.tipo !== 'acao') { if (DESKTOP) abaixar(false); else esconder(); }
+  if (daBusca2(e)) { if (item.alvo.valor !== 'sair') esconderBusca2(); }
+  else if (item.alvo.tipo !== 'acao') { if (DESKTOP) abaixar(false); else esconder(); }
   else if (!DESKTOP && item.alvo.valor !== 'sair') esconder();
   abrir(item.alvo);
 });
 ipcMain.on('copiar', (_, texto) => { clipboard.writeText(String(texto)); });
-ipcMain.on('esconder', () => esconder());
+ipcMain.on('esconder', e => (daBusca2(e) ? esconderBusca2() : esconder()));
 ipcMain.on('midia', (_, cmd) => { if (sensores && ['play', 'proxima', 'anterior'].includes(cmd)) sensores.stdin.write(cmd + '\n'); });
 ipcMain.on('nota', (_, texto) => { try { fs.writeFileSync(ARQ_NOTA, String(texto).slice(0, 20000)); } catch {} });
 const ACOES_UI = ['elevar', 'bloquear', 'suspender', 'reiniciar', 'desligar', 'sair-conta', 'gerenciador', 'modo-desktop', 'modo-popup', 'barra', 'shell-ligar', 'shell-desligar', 'voltar-windows', 'sair', 'config'];
 ipcMain.on('acao', (_, nome) => { if (ACOES_UI.includes(nome)) { log('ação', nome); acao(nome); } });
-ipcMain.on('janela', (_, p) => {
+ipcMain.on('janela', (e, p) => {
   if (!DESKTOP || !p || typeof p.hwnd !== 'number') return;
+  if (daBusca2(e)) esconderBusca2();
   if (elevado) { elevado = false; w32.paraOFundo(hwnd); enviar('desfoco'); }
   if (p.acao === 'alternar') w32.alternarJanela(p.hwnd);
   else if (p.acao === 'fechar') w32.fechar(p.hwnd);
@@ -659,6 +723,7 @@ app.whenReady().then(async () => {
   } else {
     require(DESKTOP ? './testes/selftest-desktop.js' : './testes/selftest.js')({ app, win, BASE, indexarApps, mostrar, esconder, atualizarClima, globalShortcut, atalho, log, abrir,
       DESKTOP, elevar, abaixar, w32, hwnd: () => hwnd, atualizarJanelas, secundarias,
+      alternar, busca2: () => busca2, hwndBusca2: () => hwndBusca2, monitorDaBusca,
       estado: () => ({ apps, ultimaMidia, ultimaGpu, clima, elevado, visivel }) });
   }
 });
